@@ -116,11 +116,14 @@ class MapsClient:
                 code = response.json().get("error", {}).get("code")
             except (ValueError, AttributeError):
                 pass
+            # Log what the map service said (never the API key) so a failing search can be diagnosed.
+            log.warning("OpenRouteService HTTP %s for %s %s: %s", response.status_code, method, path,
+                        response.text[:300].replace("\n", " "))
             # 2010: no road near a point, 2009: route not found, 2004: too long
             if code in (2009, 2010):
                 raise MapsError("No route found between those places for this travel mode.", 422)
-            if code == 2004:
-                raise MapsError("Those places are too far apart for this travel mode.", 422)
+            # 2004 (limit exceeded) is raised as a bad request too, so route_options can retry
+            # with a single route: the "alternatives" feature has a lower distance limit (100 km).
             raise _BadRequest(code)
         log.error("OpenRouteService error HTTP %s", response.status_code)
         raise MapsError("The map service had a problem. Please try again.", 502)
@@ -154,11 +157,15 @@ class MapsClient:
         self._geocode_cache.set(key, places)
         return places
 
-    def resolve(self, label: str, coords: list[float] | None) -> Place:
-        """Use coordinates if the client already has them, otherwise look the name up."""
+    def resolve(self, label: str, coords: list[float] | None, near: tuple[float, float] | None = None) -> Place:
+        """Use coordinates if the client already has them, otherwise look the name up.
+
+        `near` makes the lookup prefer places close to that point, so a name that exists in
+        several cities resolves to the one the traveller means.
+        """
         if coords:
             return Place(label, coords[0], coords[1])
-        found = self.search_places(label, size=1)
+        found = self.search_places(label, size=1, near=near)
         if not found:
             raise MapsError(f"Couldn't find '{label[:60]}'. Try adding the area or city.", 422)
         return Place(label, found[0].lat, found[0].lon)
@@ -185,7 +192,9 @@ class MapsClient:
             # Alternatives are not allowed for every distance or profile; retry with one route.
             try:
                 data = self._request("POST", f"/v2/directions/{profile}/geojson", json=body, headers=_GEOJSON_ACCEPT)
-            except _BadRequest:
+            except _BadRequest as exc:
+                if exc.code == 2004:
+                    raise MapsError("Those places are too far apart for this travel mode.", 422)
                 raise MapsError("A route could not be calculated for those places.", 422)
 
         routes = []

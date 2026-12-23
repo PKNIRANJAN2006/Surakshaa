@@ -14,6 +14,7 @@ import sqlite3
 import uuid
 from contextlib import asynccontextmanager, contextmanager
 from datetime import datetime, timedelta, timezone
+from typing import Optional
 
 from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException, Path, Query, Request
 from fastapi.exceptions import RequestValidationError
@@ -546,8 +547,10 @@ def search_routes(request: RouteRequest, current_user: dict = Depends(get_curren
     mode = request.transport
     client = maps.get_client()
     try:
-        start = client.resolve(request.source, request.sourceCoords)
-        end = client.resolve(request.destination, request.destinationCoords)
+        # A typed name is looked up near the other end of the trip when that end is known.
+        dest_hint = tuple(request.destinationCoords) if request.destinationCoords else None
+        start = client.resolve(request.source, request.sourceCoords, near=dest_hint)
+        end = client.resolve(request.destination, request.destinationCoords, near=(start.lat, start.lon))
         options = client.route_options(mode, start, end)
     except maps.MapsError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.message)
@@ -574,14 +577,17 @@ def search_routes(request: RouteRequest, current_user: dict = Depends(get_curren
 @app.get("/api/places/search")
 def search_places(
     q: str = Query(min_length=2, max_length=100),
+    lat: Optional[float] = Query(default=None, ge=-90, le=90),
+    lon: Optional[float] = Query(default=None, ge=-180, le=180),
     current_user: dict = Depends(get_current_user),
 ):
-    """Place suggestions for the source/destination boxes."""
+    """Place suggestions for the source/destination boxes, nearest to (lat, lon) when given."""
     if not maps.maps_enabled():
         return {"places": [], "enabled": False}
     per_user_limit("place-search", current_user["id"], 40, 60)
+    near = (lat, lon) if lat is not None and lon is not None else None
     try:
-        places = maps.get_client().search_places(q.strip(), size=5)
+        places = maps.get_client().search_places(q.strip(), size=5, near=near)
     except maps.MapsError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.message)
     return {"places": [p.as_dict() for p in places], "enabled": True}

@@ -12,7 +12,7 @@ export const CURRENT_LOCATION_LABEL = 'My current location';
  * Text box with place suggestions from the backend geocoder. Picking a suggestion keeps its
  * coordinates, so the route search needs no second lookup. Typing again clears them.
  */
-export default function PlaceInput({ id, value, onChange, placeholder, listId }) {
+export default function PlaceInput({ id, value, onChange, placeholder, listId, near = null }) {
   const [suggestions, setSuggestions] = useState([]);
   const [open, setOpen] = useState(false);
   const [active, setActive] = useState(-1);
@@ -38,7 +38,7 @@ export default function PlaceInput({ id, value, onChange, placeholder, listId })
     let cancelled = false;
     const timer = setTimeout(async () => {
       try {
-        const res = await searchPlaces(text);
+        const res = await searchPlaces(text, near);
         if (cancelled) return;
         setUnavailable(res.enabled === false);
         setSuggestions(res.places || []);
@@ -52,7 +52,7 @@ export default function PlaceInput({ id, value, onChange, placeholder, listId })
       cancelled = true;
       clearTimeout(timer);
     };
-  }, [value]);
+  }, [value, near?.[0], near?.[1]]);
 
   const pick = (place) => {
     skipNext.current = true;

@@ -23,6 +23,8 @@ export default function JourneyForm({
   const [source, setSource] = useState(initialValues?.source || '');
   const [destination, setDestination] = useState(initialValues?.destination || '');
   const [locating, setLocating] = useState(false);
+  // Last real GPS fix: used only to rank place suggestions (nearest first).
+  const [homeCoords, setHomeCoords] = useState(null);
   const [mode, setMode] = useState(initialValues?.mode || 'walking');
   const [travelDateTime, setTravelDateTime] = useState(
     initialValues?.travelDateTime || defaultTravelTime()
@@ -76,6 +78,7 @@ export default function JourneyForm({
         // Exact GPS fix: sent to the server as coordinates, so no place-name lookup can move it.
         setSource(CURRENT_LOCATION_LABEL);
         setSourceCoords([pos.coords.latitude, pos.coords.longitude]);
+        setHomeCoords([pos.coords.latitude, pos.coords.longitude]);
         setLocating(false);
         onUseCurrentLocation?.({ demo: false, accuracyMeters: pos.coords.accuracy });
       },
@@ -155,6 +158,7 @@ export default function JourneyForm({
         <div className="relative flex flex-col gap-2.5">
           <PlaceInput
             id="sr-source"
+            near={destinationCoords || homeCoords}
             listId="bengaluru-locations-list"
             value={source}
             onChange={(text, coords) => {
@@ -181,6 +185,7 @@ export default function JourneyForm({
 
           <PlaceInput
             id="sr-destination"
+            near={sourceCoords || homeCoords}
             listId="bengaluru-locations-list"
             value={destination}
             onChange={(text, coords) => {

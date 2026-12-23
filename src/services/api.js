@@ -309,9 +309,11 @@ export async function deleteAccount(password) {
  * ------------------------------------------------------------------------- */
 
 /** GET /api/places/search?q= — suggestions for the place boxes. Empty in demo mode. */
-export async function searchPlaces(query) {
+export async function searchPlaces(query, near) {
   if (IS_DEMO_MODE) return { places: [], enabled: false };
-  return requestWithFallback(`/api/places/search?q=${encodeURIComponent(query)}`, { method: 'GET' }, requireBackend);
+  // `near` = [lat, lon]: the server then prefers places close to that point.
+  const bias = Array.isArray(near) && near.length === 2 ? `&lat=${near[0]}&lon=${near[1]}` : '';
+  return requestWithFallback(`/api/places/search?q=${encodeURIComponent(query)}${bias}`, { method: 'GET' }, requireBackend);
 }
 
 /** POST /api/contacts/:id/verification — texts a 6-digit code to the contact. */
