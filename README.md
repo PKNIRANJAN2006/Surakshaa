@@ -137,3 +137,5 @@ Honest limits:
 
 1. Backend: `cd backend && fly launch --no-deploy --copy-config`, `fly volumes create suraksha_data --size 1 --region bom`, `fly secrets set ...`, `fly scale count 1`, `fly deploy`.
 2. Website: connect the repo to Cloudflare Pages (build `npm run build`, output `dist`, variable `VITE_API_BASE_URL`).
+#   S u r a k s h a a  
+ 
