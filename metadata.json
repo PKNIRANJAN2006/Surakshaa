@@ -1,0 +1,6 @@
+{
+  "name": "SurakshaRoute",
+  "description": "AI-Powered Multimodal Safety Navigation for Women — Compare safety-scored routes and monitor journeys across walking, cab, scooter, cycling, and public transport.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

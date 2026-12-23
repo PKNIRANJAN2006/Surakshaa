@@ -1,0 +1,60 @@
+export const INITIAL_TRUSTED_CONTACTS = [
+  {
+    id: 'contact-1',
+    name: 'Kavya Nair',
+    relationship: 'Sister',
+    phone: '+91 98450 11234',
+    email: 'kavya.nair@example.com',
+    notifyOnStart: true,
+    notifyOnDeviation: true,
+    emergencyPriority: 'Primary',
+  },
+  {
+    id: 'contact-2',
+    name: 'Rohan Sharma',
+    relationship: 'Partner',
+    phone: '+91 98801 44521',
+    email: 'rohan.sharma@example.com',
+    notifyOnStart: true,
+    notifyOnDeviation: true,
+    emergencyPriority: 'Primary',
+  },
+  {
+    id: 'contact-3',
+    name: 'Priya Menon',
+    relationship: 'Colleague',
+    phone: '+91 99002 77810',
+    email: 'priya.menon@example.com',
+    notifyOnStart: false,
+    notifyOnDeviation: true,
+    emergencyPriority: 'Secondary',
+  },
+];
+
+export const DEFAULT_USER_PROFILE = {
+  id: 'usr-demo-01',
+  fullName: 'Shruti Deshmukh',
+  email: 'shruti.deshmukh@example.com',
+  phone: '+91 98451 66789',
+  city: 'Bengaluru, Karnataka',
+  emergencyNote: 'Prefer main arterial roads and Namma Metro connections after 7:30 PM.',
+  preferredMode: 'walking',
+  maxAdditionalMinutes: 15,
+  safetyPreferences: {
+    prioritizeWellLitRoads: true,
+    preferTransitCorridors: true,
+    avoidIsolatedShortcuts: true,
+    prioritizeCctvJunctions: true,
+  },
+  notificationPreferences: {
+    autoNotifyStart: false,
+    routeDeviationAlerts: true,
+    arrivalConfirmationPrompt: true,
+    delayCheckInReminder: true,
+  },
+  privacyPreferences: {
+    maskHomeAddressInLinks: true,
+    anonymizeSavedHistory: true,
+    autoExpireDemoShareLinks: true,
+  },
+};

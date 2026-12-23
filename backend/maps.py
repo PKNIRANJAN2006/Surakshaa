@@ -1,0 +1,351 @@
+"""Place search and routing through OpenRouteService (https://openrouteservice.org).
+
+The API key stays on the server. The browser only ever talks to our own API.
+"""
+from __future__ import annotations
+
+import logging
+import threading
+import time
+from dataclasses import dataclass
+
+import httpx
+
+from config import settings
+from geo import simplify_polyline
+
+log = logging.getLogger("suraksha.maps")
+
+# OpenRouteService has no public-transport or scooter profile. Scooters use the
+# car network and "transit" is approximated the same way (flagged in the response).
+PROFILE_BY_MODE = {
+    "walking": "foot-walking",
+    "cab": "driving-car",
+    "scooter": "driving-car",
+    "cycling": "cycling-regular",
+    "transit": "driving-car",
+}
+MODE_NOTES = {
+    "scooter": "Bike/scooter routes use the road network for cars.",
+    "transit": "Public-transport schedules are not available, so this uses road routing as an approximation.",
+}
+
+# ORS "waytype" codes
+_MAIN_ROADS = {1, 2, 3}      # state road, road, street
+_ISOLATED = {4, 5}           # path, track
+
+
+# The GeoJSON directions endpoint refuses a plain 'application/json' Accept header (HTTP 406).
+_GEOJSON_ACCEPT = {"Accept": "application/geo+json, application/json;charset=UTF-8"}
+
+
+class MapsError(Exception):
+    """An error with a message that is safe to show to the user."""
+
+    def __init__(self, message: str, status_code: int = 502):
+        super().__init__(message)
+        self.message = message
+        self.status_code = status_code
+
+
+@dataclass
+class Place:
+    label: str
+    lat: float
+    lon: float
+
+    def as_dict(self) -> dict:
+        return {"label": self.label, "lat": self.lat, "lon": self.lon}
+
+
+class _TTLCache:
+    def __init__(self, ttl_seconds: int, max_items: int = 500) -> None:
+        self.ttl, self.max_items = ttl_seconds, max_items
+        self._data: dict = {}
+        self._lock = threading.Lock()
+
+    def get(self, key):
+        with self._lock:
+            hit = self._data.get(key)
+            if hit and time.monotonic() - hit[0] < self.ttl:
+                return hit[1]
+            self._data.pop(key, None)
+            return None
+
+    def set(self, key, value) -> None:
+        with self._lock:
+            if len(self._data) >= self.max_items:
+                self._data.pop(next(iter(self._data)))
+            self._data[key] = (time.monotonic(), value)
+
+    def clear(self) -> None:
+        with self._lock:
+            self._data.clear()
+
+
+class MapsClient:
+    def __init__(self, transport: httpx.BaseTransport | None = None) -> None:
+        self._client = httpx.Client(
+            base_url=settings.ors_base_url,
+            headers={"Authorization": settings.ors_api_key, "Accept": "application/json"},
+            timeout=httpx.Timeout(12.0, connect=5.0),
+            transport=transport,
+        )
+        self._geocode_cache = _TTLCache(24 * 3600)
+        self._route_cache = _TTLCache(10 * 60)
+
+    # ---------------------------------------------------------------- helpers
+    def _request(self, method: str, path: str, **kwargs) -> dict:
+        try:
+            response = self._client.request(method, path, **kwargs)
+        except httpx.TimeoutException:
+            raise MapsError("The map service took too long to respond. Please try again.", 504)
+        except httpx.HTTPError:
+            raise MapsError("The map service is unreachable right now. Please try again.", 502)
+
+        if response.status_code == 200:
+            return response.json()
+        if response.status_code in (401, 403):
+            log.error("OpenRouteService rejected our API key (HTTP %s)", response.status_code)
+            raise MapsError("Maps are not configured correctly on the server.", 502)
+        if response.status_code == 429:
+            raise MapsError("The map service is busy. Please try again in a minute.", 503)
+        if response.status_code in (400, 404):
+            code = None
+            try:
+                code = response.json().get("error", {}).get("code")
+            except (ValueError, AttributeError):
+                pass
+            # 2010: no road near a point, 2009: route not found, 2004: too long
+            if code in (2009, 2010):
+                raise MapsError("No route found between those places for this travel mode.", 422)
+            if code == 2004:
+                raise MapsError("Those places are too far apart for this travel mode.", 422)
+            raise _BadRequest(code)
+        log.error("OpenRouteService error HTTP %s", response.status_code)
+        raise MapsError("The map service had a problem. Please try again.", 502)
+
+    # ----------------------------------------------------------------- places
+    def search_places(self, text: str, size: int = 5, near: tuple[float, float] | None = None) -> list[Place]:
+        key = (text.strip().lower(), size, near and (round(near[0], 2), round(near[1], 2)))
+        cached = self._geocode_cache.get(key)
+        if cached is not None:
+            return cached
+
+        params: dict = {"text": text, "size": size}
+        if settings.ors_country:
+            params["boundary.country"] = settings.ors_country
+        if near:
+            params["focus.point.lat"], params["focus.point.lon"] = near
+        try:
+            data = self._request("GET", f"{settings.ors_geocode_url}/search", params=params)
+        except _BadRequest:
+            raise MapsError("That place could not be searched.", 422)
+
+        places = []
+        for feature in data.get("features", []):
+            try:
+                lon, lat = feature["geometry"]["coordinates"][:2]
+                label = str(feature["properties"].get("label") or feature["properties"].get("name") or "")
+            except (KeyError, TypeError, ValueError):
+                continue
+            if label:
+                places.append(Place(label[:200], float(lat), float(lon)))
+        self._geocode_cache.set(key, places)
+        return places
+
+    def resolve(self, label: str, coords: list[float] | None) -> Place:
+        """Use coordinates if the client already has them, otherwise look the name up."""
+        if coords:
+            return Place(label, coords[0], coords[1])
+        found = self.search_places(label, size=1)
+        if not found:
+            raise MapsError(f"Couldn't find '{label[:60]}'. Try adding the area or city.", 422)
+        return Place(label, found[0].lat, found[0].lon)
+
+    # ----------------------------------------------------------------- routes
+    def route_options(self, mode: str, start: Place, end: Place) -> list[dict]:
+        """Return up to three candidate routes as dicts with geometry, distance and way types."""
+        profile = PROFILE_BY_MODE[mode]
+        key = (profile, round(start.lat, 5), round(start.lon, 5), round(end.lat, 5), round(end.lon, 5))
+        cached = self._route_cache.get(key)
+        if cached is not None:
+            return cached
+
+        body = {
+            "coordinates": [[start.lon, start.lat], [end.lon, end.lat]],
+            "preference": "fastest",
+            "instructions": False,
+            "extra_info": ["waytype"],
+        }
+        alternatives = {"alternative_routes": {"target_count": 3, "weight_factor": 1.6, "share_factor": 0.6}}
+        try:
+            data = self._request("POST", f"/v2/directions/{profile}/geojson", json={**body, **alternatives}, headers=_GEOJSON_ACCEPT)
+        except _BadRequest:
+            # Alternatives are not allowed for every distance or profile; retry with one route.
+            try:
+                data = self._request("POST", f"/v2/directions/{profile}/geojson", json=body, headers=_GEOJSON_ACCEPT)
+            except _BadRequest:
+                raise MapsError("A route could not be calculated for those places.", 422)
+
+        routes = []
+        for feature in data.get("features", []):
+            try:
+                coords = feature["geometry"]["coordinates"]
+                summary = feature["properties"]["summary"]
+                points = [[c[1], c[0]] for c in coords]  # ORS is [lon, lat]; we use [lat, lon]
+                routes.append(
+                    {
+                        "points": points,
+                        "distance_m": float(summary["distance"]),
+                        "duration_s": float(summary["duration"]),
+                        "waytypes": feature["properties"].get("extras", {}).get("waytype", {}).get("values", []),
+                    }
+                )
+            except (KeyError, TypeError, ValueError, IndexError):
+                continue
+        if not routes:
+            raise MapsError("No route found between those places for this travel mode.", 422)
+        self._route_cache.set(key, routes)
+        return routes
+
+
+class _BadRequest(Exception):
+    def __init__(self, code):
+        self.code = code
+
+
+# ---------------------------------------------------------------------------
+# Safety estimate. This is a transparent heuristic, NOT measured safety data.
+# ---------------------------------------------------------------------------
+def way_shares(waytypes: list, total_points: int) -> tuple[float, float]:
+    """Fraction of the route on main roads and on isolated paths/tracks."""
+    covered = main = isolated = 0
+    for item in waytypes:
+        try:
+            start, end, kind = int(item[0]), int(item[1]), int(item[2])
+        except (TypeError, ValueError, IndexError):
+            continue
+        length = max(0, end - start)
+        covered += length
+        if kind in _MAIN_ROADS:
+            main += length
+        elif kind in _ISOLATED:
+            isolated += length
+    if covered == 0:
+        return 0.0, 0.0
+    return main / covered, isolated / covered
+
+
+def is_night(travel_datetime: str | None) -> bool:
+    """Treat 8 pm - 5 am as night. Without a time, assume evening (the cautious choice)."""
+    if not travel_datetime:
+        return True
+    try:
+        hour = int(travel_datetime[11:13])
+    except (ValueError, IndexError):
+        return True
+    return hour >= 20 or hour < 5
+
+
+def safety_estimate(waytypes: list, total_points: int, night: bool) -> int:
+    main, isolated = way_shares(waytypes, total_points)
+    score = 62 + 25 * main - 22 * isolated - (8 if night else 0)
+    return int(max(25, min(95, round(score))))
+
+
+def risk_level(score: int) -> str:
+    return "Low" if score >= 75 else "Moderate" if score >= 55 else "Elevated"
+
+
+def build_route_response(
+    options: list[dict], mode: str, mode_label: str, night: bool, contexts: list | None = None
+) -> list[dict]:
+    """Turn raw candidates into the 'fastest' and 'safest' cards the frontend shows."""
+    scored = []
+    from safety_data import build_segments, facilities_for, lighting_coverage_pct, score_factors
+
+    for i, opt in enumerate(options):
+        ctx = contexts[i] if contexts and i < len(contexts) else None
+        base = safety_estimate(opt["waytypes"], len(opt["points"]), False)
+        factors = score_factors(ctx, night)
+        score = int(max(25, min(95, base + sum(f["points"] for f in factors))))
+        scored.append({**opt, "score": score, "factors": factors, "ctx": ctx,
+                       "lighting": lighting_coverage_pct(ctx),
+                       "segments": build_segments(opt["points"], opt["waytypes"], ctx, night),
+                       "facilities": facilities_for(opt["points"], ctx),
+                       "minutes": max(1, round(opt["duration_s"] / 60))})
+
+    fastest = min(scored, key=lambda r: r["duration_s"])
+    # Safest = highest score; ties go to the quicker route.
+    safest = max(scored, key=lambda r: (r["score"], -r["duration_s"]))
+    same = safest is fastest
+
+    def card(route: dict, kind: str, name: str, recommended: bool) -> dict:
+        main, isolated = way_shares(route["waytypes"], len(route["points"]))
+        ctx = route["ctx"]
+        if ctx is not None and ctx.available:
+            notes = ["Score uses road types, time of day, lighting and places from OpenStreetMap, and issue reports from users. "
+                     "It is an estimate: it does not use crime statistics or CCTV data, and OpenStreetMap can be incomplete."]
+        else:
+            notes = ["Safety score is an estimate from road types and time of day. It does not use real lighting, crime or CCTV data."]
+        if ctx is not None:
+            notes.extend(ctx.notes)
+        if MODE_NOTES.get(mode):
+            notes.append(MODE_NOTES[mode])
+        advantages = []
+        if kind == "fastest":
+            advantages.append("Shortest estimated travel time")
+        if main >= 0.6:
+            advantages.append(f"{round(main * 100)}% of the route is on main roads and streets")
+        if isolated >= 0.15:
+            notes.append(f"{round(isolated * 100)}% of the route is on paths or tracks, which may be quiet at night.")
+        return {
+            "id": f"route-{kind}-{mode}",
+            "name": name,
+            "type": kind,
+            "mode": mode,
+            "modeLabel": mode_label,
+            "waypoints": simplify_polyline(route["points"]),
+            "distanceKm": round(route["distance_m"] / 1000, 1),
+            "durationMin": route["minutes"],
+            "estimatedSafetyScore": route["score"],
+            "isRecommended": recommended,
+            "riskLevel": risk_level(route["score"]),
+            "additionalMinutes": max(0, route["minutes"] - fastest["minutes"]),
+            "scoreBasis": "map-data" if (route["ctx"] is not None and route["ctx"].available) else "heuristic",
+            "safetyFactors": route["factors"],
+            "segments": route["segments"],
+            "safetyFacilities": route["facilities"],
+            "lightingCoveragePct": route["lighting"],
+            "helpPointsNearby": route["ctx"].help_points if route["ctx"] is not None and route["ctx"].available else None,
+            "advantages": advantages,
+            "cautionNotes": notes,
+        }
+
+    if same:
+        return [card(fastest, "fastest", "Fastest Route", True)]
+    return [
+        card(fastest, "fastest", "Fastest Route", False),
+        card(safest, "safest", "Safety Prioritized Route", True),
+    ]
+
+
+_client: MapsClient | None = None
+
+
+def get_client() -> MapsClient:
+    global _client
+    if _client is None:
+        _client = MapsClient()
+    return _client
+
+
+def set_client(client: MapsClient | None) -> None:
+    """Swap the client (used by tests)."""
+    global _client
+    _client = client
+
+
+def maps_enabled() -> bool:
+    return bool(settings.ors_api_key) or _client is not None

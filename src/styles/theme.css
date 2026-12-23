@@ -1,0 +1,88 @@
+:root {
+  --sr-navy-950: #07101f;
+  --sr-navy-900: #0b172a;
+  --sr-navy-800: #13233f;
+  --sr-navy-700: #1e355a;
+  --sr-slate-50: #f8fafc;
+  --sr-slate-100: #f1f5f9;
+  --sr-slate-200: #e2e8f0;
+  --sr-slate-600: #475569;
+  --sr-slate-900: #0f172a;
+  --sr-emerald-600: #059669;
+  --sr-emerald-700: #047857;
+  --sr-amber-600: #d97706;
+  --sr-red-600: #dc2626;
+  --sr-font-display: "Plus Jakarta Sans", system-ui, -apple-system, sans-serif;
+  --sr-font-body: "DM Sans", system-ui, -apple-system, sans-serif;
+  --sr-font-mono: "JetBrains Mono", ui-monospace, monospace;
+}
+
+body {
+  font-family: var(--sr-font-body);
+  background-color: var(--sr-slate-50);
+  color: var(--sr-slate-900);
+}
+
+h1,
+h2,
+h3,
+h4,
+.font-display {
+  font-family: var(--sr-font-display);
+}
+
+.font-mono-tabular {
+  font-family: var(--sr-font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+.text-balance {
+  text-wrap: balance;
+}
+
+/* Leaflet container & custom marker containment */
+.leaflet-container {
+  font-family: var(--sr-font-body);
+  z-index: 1;
+  background-color: #e2e8f0;
+}
+
+.leaflet-top,
+.leaflet-bottom {
+  z-index: 400;
+}
+
+.sr-map-pin {
+  background: transparent;
+  border: none;
+}
+
+.sr-leaflet-popup .leaflet-popup-content-wrapper {
+  border-radius: 10px;
+  border: 1px solid #e2e8f0;
+  box-shadow: 0 10px 25px -5px rgba(11, 23, 42, 0.14);
+  padding: 2px;
+}
+
+.sr-leaflet-popup .leaflet-popup-content {
+  margin: 10px 12px;
+  font-family: var(--sr-font-body);
+  font-size: 13px;
+  line-height: 1.45;
+  color: #0f172a;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
