@@ -87,6 +87,8 @@ class Settings:
     # live map-data safety signals (OpenStreetMap via Overpass)
     safety_data_enabled: bool
     overpass_url: str
+    weather_enabled: bool
+    weather_url: str
     local_utc_offset_minutes: int
     # SMS
     sms_provider: str
@@ -207,6 +209,8 @@ def load_settings() -> Settings:
         ors_country=os.getenv("ORS_COUNTRY", "IN").strip(),
         safety_data_enabled=os.getenv("SAFETY_DATA_ENABLED", "true").strip().lower() not in ("0", "false", "no"),
         overpass_url=os.getenv("OVERPASS_URL", "https://overpass-api.de/api/interpreter").strip(),
+        weather_enabled=os.getenv("WEATHER_ENABLED", "true").strip().lower() not in ("0", "false", "no"),
+        weather_url=os.getenv("WEATHER_URL", "https://api.open-meteo.com/v1/forecast").strip(),
         local_utc_offset_minutes=_env_int("LOCAL_UTC_OFFSET_MINUTES", 330, -720, 840),
         sms_provider=sms_provider,
         twilio_account_sid=twilio_sid,

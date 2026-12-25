@@ -70,6 +70,32 @@ def is_dark(travel_datetime: str | None, lat: float, lon: float) -> bool:
     return solar_elevation_deg(parse_local_time(travel_datetime), lat, lon) < -3
 
 
+PROFILE_SAMPLES = 12
+
+
+def darkness_profile(points: list[list[float]], travel_datetime: str | None, duration_s: float) -> list[bool]:
+    """Is it dark at each stretch of the trip, at the time you would actually be there?
+
+    The route is sampled evenly; the clock time at each sample is the departure time plus the
+    share of the trip travelled so far. A trip that starts at dusk is partly lit and partly dark.
+    """
+    if not points:
+        return []
+    depart = parse_local_time(travel_datetime)
+    n = min(PROFILE_SAMPLES, len(points))
+    out = []
+    for k in range(n):
+        frac = (k + 0.5) / n
+        p = points[min(len(points) - 1, int(frac * len(points)))]
+        when = depart + timedelta(seconds=duration_s * frac)
+        out.append(solar_elevation_deg(when, p[0], p[1]) < -3)
+    return out
+
+
+def dark_share(profile: list[bool]) -> float:
+    return sum(profile) / len(profile) if profile else 0.0
+
+
 # ---------------------------------------------------------------------------
 # Data gathered for one route
 # ---------------------------------------------------------------------------
@@ -91,6 +117,8 @@ class RouteContext:
     # Kept so the route can be cut into segments and facilities shown on the map.
     elements: list[dict] = field(default_factory=list)        # raw OSM elements with a position
     report_points: list[tuple[str, float, float]] = field(default_factory=list)
+    sampled_km: float | None = None         # long trips: how much of the route was actually checked
+    total_km: float = 0.0
 
     @property
     def lit_share(self) -> float | None:
@@ -111,22 +139,63 @@ def _route_length_km(points: list[list[float]]) -> float:
     return sum(haversine_m(tuple(a), tuple(b)) for a, b in zip(points, points[1:])) / 1000
 
 
-def build_query(points: list[list[float]]) -> str:
-    line = ",".join(f"{p[0]:.5f},{p[1]:.5f}" for p in points)
-    return (
-        "[out:json][timeout:20];("
-        f'node(around:40,{line})["highway"="street_lamp"];'
-        f'way(around:25,{line})["highway"]["lit"];'
-        f'nwr(around:150,{line})["amenity"~"^(police|hospital|clinic|pharmacy)$"];'
-        f'nwr(around:100,{line})["shop"~"^(convenience|supermarket|mall)$"];'
-        f'nwr(around:100,{line})["amenity"~"^(bar|pub|nightclub)$"];'
-        f'nwr(around:100,{line})["shop"="alcohol"];'
-        f'nwr(around:60,{line})["abandoned"];'
-        f'nwr(around:50,{line})["highway"="construction"];'
-        f'nwr(around:60,{line})["landuse"~"^(construction|brownfield)$"];'
-        f'node(around:60,{line})["highway"="bus_stop"];'
-        ");out tags center;"
-    )
+def build_query(lines: list[list[list[float]]] | list[list[float]], timeout: int = 20) -> str:
+    """One Overpass union around one polyline, or around several sample windows of a long route."""
+    if lines and isinstance(lines[0][0], (int, float)):
+        lines = [lines]  # a single polyline was given
+    parts = []
+    for pts in lines:
+        line = ",".join(f"{p[0]:.5f},{p[1]:.5f}" for p in pts)
+        parts.extend([
+            f'node(around:40,{line})["highway"="street_lamp"];',
+            f'way(around:25,{line})["highway"]["lit"];',
+            f'nwr(around:150,{line})["amenity"~"^(police|hospital|clinic|pharmacy)$"];',
+            f'nwr(around:100,{line})["shop"~"^(convenience|supermarket|mall)$"];',
+            f'nwr(around:100,{line})["amenity"~"^(bar|pub|nightclub)$"];',
+            f'nwr(around:100,{line})["shop"="alcohol"];',
+            f'nwr(around:60,{line})["abandoned"];',
+            f'nwr(around:50,{line})["highway"="construction"];',
+            f'nwr(around:60,{line})["landuse"~"^(construction|brownfield)$"];',
+            f'node(around:60,{line})["highway"="bus_stop"];',
+        ])
+    return f"[out:json][timeout:{timeout}];(" + "".join(parts) + ");out tags center;"
+
+
+def _point_at(points: list[list[float]], cum: list[float], d: float) -> list[float]:
+    """The position d metres along the route."""
+    for i in range(1, len(points)):
+        if cum[i] >= d:
+            span = cum[i] - cum[i - 1]
+            t = (d - cum[i - 1]) / span if span > 0 else 0.0
+            a, b = points[i - 1], points[i]
+            return [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t]
+    return list(points[-1])
+
+
+SAMPLE_WINDOWS = 14
+WINDOW_KM = 1.2
+
+
+def sample_windows(points: list[list[float]], windows: int = SAMPLE_WINDOWS, window_km: float = WINDOW_KM
+                   ) -> tuple[list[list[list[float]]], float]:
+    """Evenly spaced short stretches of a long route. Returns (stretches, km covered)."""
+    cum = _cumulative_m(points)
+    total = cum[-1]
+    half = window_km * 500
+    out, covered = [], 0.0
+    for k in range(windows):
+        centre = total * (k + 0.5) / windows
+        lo, hi = max(0.0, centre - half), min(total, centre + half)
+        # Long straight stretches have few vertices, so interpolate the ends of the window.
+        piece = [_point_at(points, cum, lo)]
+        piece += [p for p, c in zip(points, cum) if lo < c < hi]
+        piece.append(_point_at(points, cum, hi))
+        piece = simplify_polyline(piece, tolerance_m=25, max_points=8)
+        if len(piece) < 2:
+            continue
+        out.append(piece)
+        covered += hi - lo
+    return out, covered / 1000
 
 
 def element_position(el: dict) -> tuple[float, float] | None:
@@ -198,7 +267,7 @@ def _count_reports(found: list[tuple[str, float, float]]) -> list[tuple[str, int
 
 class SafetyDataClient:
     def __init__(self, transport: httpx.BaseTransport | None = None) -> None:
-        self._client = httpx.Client(transport=transport, timeout=httpx.Timeout(22.0, connect=5.0),
+        self._client = httpx.Client(transport=transport, timeout=httpx.Timeout(32.0, connect=5.0),
                                     headers={"User-Agent": "SurakshaRoute/1.0 (route safety estimate)"})
         self._cache: dict[tuple, tuple[float, RouteContext]] = {}
 
@@ -214,9 +283,15 @@ class SafetyDataClient:
 
         lats = [p[0] for p in line]
         lons = [p[1] for p in line]
+        ctx.total_km = ctx.length_km
+        query_lines = None
         if max(lats) - min(lats) > MAX_BBOX_DEGREES or max(lons) - min(lons) > MAX_BBOX_DEGREES:
-            ctx.notes.append("This trip is too long for a detailed map-data check.")
-            return ctx
+            # Too long for one map-data request: check evenly spaced stretches instead.
+            query_lines, ctx.sampled_km = sample_windows(points)
+            if not query_lines:
+                ctx.notes.append("This trip is too long for a detailed map-data check.")
+                return ctx
+            line = [p for w in query_lines for p in w]
 
         key = tuple((round(p[0], 4), round(p[1], 4)) for p in line)
         import time
@@ -228,7 +303,8 @@ class SafetyDataClient:
             return cached
 
         try:
-            response = self._client.post(settings.overpass_url, data={"data": build_query(line)})
+            query = build_query(query_lines, timeout=28) if query_lines else build_query(line)
+            response = self._client.post(settings.overpass_url, data={"data": query})
             if response.status_code != 200:
                 raise httpx.HTTPError(f"HTTP {response.status_code}")
             elements = response.json().get("elements", [])
@@ -238,6 +314,12 @@ class SafetyDataClient:
             return ctx
 
         ctx.available = True
+        if ctx.sampled_km:
+            # Densities (lamps per km) must be measured over the part we actually looked at.
+            ctx.length_km = ctx.sampled_km
+            ctx.notes.append(
+                f"Long trip: map data was checked for {ctx.sampled_km:.0f} km in {len(query_lines)} sample stretches "
+                f"spread along the {ctx.total_km:.0f} km route, not the whole way.")
         _classify(elements, ctx)
         ctx.elements = [e for e in elements if element_position(e)][:3000]
         if len(self._cache) > 200:
@@ -249,22 +331,31 @@ class SafetyDataClient:
 # ---------------------------------------------------------------------------
 # Scoring: every point added or removed is listed so the user can see why
 # ---------------------------------------------------------------------------
-def score_factors(ctx: RouteContext | None, dark: bool) -> list[dict]:
-    """Return [{label, points, detail}] adjustments on top of the road-type score."""
+def score_factors(ctx: RouteContext | None, dark: bool | float) -> list[dict]:
+    """Return [{label, points, detail}] adjustments on top of the road-type score.
+
+    ``dark`` is the share (0 to 1) of the trip that happens after dark; True and False still work.
+    Penalties for darkness grow with that share, so a trip that ends before sunset is not
+    punished like one made fully at night.
+    """
+    d = max(0.0, min(1.0, float(dark)))
+    night = d >= 0.5
     factors: list[dict] = []
-    if dark:
-        factors.append({"label": "After dark", "points": -8, "detail": "The sun is down at this time and place."})
+    if d >= 0.05:
+        detail = "The sun is down at this time and place." if d >= 0.95 else \
+            f"About {round(d * 100)}% of this trip happens after dark, at the time you would be there."
+        factors.append({"label": "After dark", "points": -round(8 * d), "detail": detail})
     if ctx is None:
         return factors
 
     if ctx.available:
         share, density = ctx.lit_share, ctx.lamps_per_km
         if share is not None:
-            pts = round((share - 0.5) * (24 if dark else 6))
+            pts = round((share - 0.5) * (6 + 18 * d))
             factors.append({"label": "Street lighting", "points": pts,
                             "detail": f"{round(share * 100)}% of mapped road sections are tagged as lit."})
-        if density is not None and (dark or density < 3):
-            pts = 5 if density >= 15 else 2 if density >= 6 else (-4 if dark and ctx.has_lighting_data else 0)
+        if density is not None and (night or density < 3):
+            pts = 5 if density >= 15 else 2 if density >= 6 else (-4 if night and ctx.has_lighting_data else 0)
             if pts:
                 factors.append({"label": "Street lamps", "points": pts, "detail": f"About {density:.0f} mapped lamps per km."})
         if not ctx.has_lighting_data:
@@ -273,10 +364,10 @@ def score_factors(ctx: RouteContext | None, dark: bool) -> list[dict]:
         if ctx.help_points:
             factors.append({"label": "Help nearby", "points": min(6, 3 + ctx.police * 2),
                             "detail": f"{ctx.help_points} police station, hospital or pharmacy within 150 m of the route."})
-        if ctx.shops and dark:
+        if ctx.shops and night:
             factors.append({"label": "Shops on the way", "points": 2, "detail": "Shops may still be open. Not checked."})
         if ctx.nightlife:
-            factors.append({"label": "Bars or alcohol outlets", "points": -(4 if dark else 1),
+            factors.append({"label": "Bars or alcohol outlets", "points": -round(1 + 3 * d),
                             "detail": f"{ctx.nightlife} within 100 m. Can mean more late-night crowding."})
         if ctx.derelict:
             factors.append({"label": "Abandoned or construction land", "points": -min(8, 4 * ctx.derelict),
@@ -383,7 +474,7 @@ def _lighting_label(ctx: RouteContext) -> str:
 
 
 def build_segments(points: list[list[float]], waytypes: list, ctx: RouteContext | None,
-                   dark: bool, max_segments: int = 8) -> list[dict]:
+                   dark: bool | float, max_segments: int = 8, dark_profile: list[bool] | None = None) -> list[dict]:
     """Cut the route into pieces and score each one with the same rules as the whole route."""
     import maps
 
@@ -447,7 +538,11 @@ def build_segments(points: list[list[float]], waytypes: list, ctx: RouteContext 
             seg_ctx = RouteContext(available=ctx.available, length_km=length_m / 1000)
             _classify(assigned[i], seg_ctx)
             seg_ctx.reports = _count_reports(reports_by[i])
-        factors = score_factors(seg_ctx, dark)
+        seg_dark = dark
+        if dark_profile:
+            mid = (cum[a] + cum[b]) / 2 / total_m
+            seg_dark = dark_profile[min(len(dark_profile) - 1, int(mid * len(dark_profile)))]
+        factors = score_factors(seg_ctx, seg_dark)
         score = int(max(25, min(95, round(base + sum(f["points"] for f in factors)))))
         worst = [f for f in factors if f["points"] < 0 and f["label"] != "After dark"]
         worst.sort(key=lambda f: f["points"])
@@ -460,6 +555,7 @@ def build_segments(points: list[list[float]], waytypes: list, ctx: RouteContext 
             "score": score,
             "risk": maps.risk_level(score),
             "lighting": _lighting_label(seg_ctx) if seg_ctx is not None else "Unknown",
+            "dark": bool(seg_dark) if isinstance(seg_dark, bool) or dark_profile else None,
             "notes": notes,
             "path": simplify_polyline(pts, tolerance_m=10, max_points=120),
         })

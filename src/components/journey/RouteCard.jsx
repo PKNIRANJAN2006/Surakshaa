@@ -1,5 +1,5 @@
 import React from 'react';
-import { Check, AlertCircle, Navigation, Eye, Clock, MapPin } from 'lucide-react';
+import { Check, AlertCircle, Navigation, Eye } from 'lucide-react';
 import SafetyScore from '../safety/SafetyScore.jsx';
 import RiskBadge from '../safety/RiskBadge.jsx';
 import { formatDistance, formatDuration } from '../../utils/formatters.js';
@@ -30,7 +30,11 @@ export default function RouteCard({
             </p>
           ) : (
             <p className="text-xs font-medium text-slate-500">
-              {route.type === 'fastest' ? 'Shortest Travel Time Option' : 'Intermediate Corridor Option'}
+              {route.type === 'fastest'
+                ? 'Shortest Travel Time Option'
+                : route.type === 'balanced'
+                ? 'Best Trade-off Between Time and Safety'
+                : 'Another Road Option'}
             </p>
           )}
           <h3 className="text-lg font-bold text-slate-900 leading-snug">{route.name}</h3>
@@ -67,26 +71,27 @@ export default function RouteCard({
         </div>
       </div>
 
-      {route.lightingCoveragePct != null ? (
-      <div className="mt-4 grid grid-cols-2 gap-x-4 gap-y-1.5 text-xs text-slate-600">
-        <div className="flex items-center justify-between">
-          <span>Street Lighting</span>
-          <span className="font-mono-tabular font-semibold text-slate-900">
-            {route.lightingCoveragePct}%
-          </span>
-        </div>
-        <div className="flex items-center justify-between">
-          <span>Nearest Police</span>
-          <span className="font-mono-tabular font-semibold text-slate-900">
-            {route.policeProximityKm} km
-          </span>
-        </div>
-        <div className="col-span-2 flex items-center justify-between pt-0.5">
-          <span>Corridor Activity</span>
-          <span className="font-medium text-slate-800">{route.footfallLevel}</span>
-        </div>
-      </div>
-      ) : null}
+      <dl className="mt-4 grid grid-cols-2 gap-x-4 gap-y-1.5 text-xs text-slate-600">
+        {[
+          ['Arrives', route.arrivesAt],
+          ['After dark', route.darkSharePct != null ? `${route.darkSharePct}% of trip` : null],
+          ['Weather', route.weather ? `${route.weather.label}${route.weather.impactPoints ? ` (${route.weather.impactPoints})` : ''}` : null],
+          ['Street lighting', route.lightingCoveragePct != null ? `${route.lightingCoveragePct}% lit` : null],
+          ['Main roads', route.mainRoadPct != null ? `${route.mainRoadPct}%` : null],
+          ['Paths / tracks', route.isolatedPct != null ? `${route.isolatedPct}%` : null],
+          ['Help points', route.helpPointsNearby != null ? route.helpPointsNearby : null],
+          ['User reports', route.reportCount != null ? route.reportCount : null],
+          ['Weakest stretch', route.worstSegment ? `${route.worstSegment.score}/100` : null],
+          ['Points lost / gained', route.scorePointsLost != null ? `${route.scorePointsLost} / +${route.scorePointsGained}` : null],
+        ]
+          .filter(([, value]) => value != null)
+          .map(([label, value]) => (
+            <div key={label} className="flex items-center justify-between gap-2">
+              <dt>{label}</dt>
+              <dd className="font-mono-tabular font-semibold text-slate-900 text-right">{value}</dd>
+            </div>
+          ))}
+      </dl>
 
       {route.segments?.length ? (
         <details className="mt-3 rounded-lg border border-slate-200 bg-slate-50 p-3 text-xs">

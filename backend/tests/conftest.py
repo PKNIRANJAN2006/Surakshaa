@@ -13,6 +13,7 @@ os.environ["ALLOWED_HOSTS"] = "testserver,localhost"
 os.environ["MAX_BODY_BYTES"] = "20000"
 os.environ["SMS_PROVIDER"] = "log"
 os.environ["SAFETY_DATA_ENABLED"] = "false"
+os.environ["WEATHER_ENABLED"] = "false"
 os.environ["FRONTEND_BASE_URL"] = "https://app.test"
 os.environ["ORS_API_KEY"] = ""
 # Pin the map URLs so the mocked transports in the tests do not depend on production defaults.
@@ -48,6 +49,8 @@ def client():
         maps.set_client(None)
         import safety_data
         safety_data.set_client(None)
+        import weather
+        weather.set_client(None)
         c.sms = provider
         yield c
 

@@ -3,6 +3,7 @@ import { useNavigate } from 'react-router-dom';
 import { ShieldCheck, ArrowLeft, Clock, Lightbulb } from 'lucide-react';
 import MainLayout from '../layouts/MainLayout.jsx';
 import RouteCard from '../components/journey/RouteCard.jsx';
+import ComparisonTable from '../components/journey/ComparisonTable.jsx';
 import MapView from '../components/map/MapView.jsx';
 import SafetyDisclaimer from '../components/common/SafetyDisclaimer.jsx';
 import DemoRouteBanner from '../components/common/DemoRouteBanner.jsx';
@@ -119,9 +120,11 @@ export default function RouteComparison() {
           showFacilityFilters={true}
         />
 
+        <ComparisonTable routes={routes} activeId={activeRoute?.id} onPick={handlePreview} />
+
         {/* Route Comparison Cards */}
         <section aria-label="Route alternatives">
-          <div className="grid grid-cols-1 lg:grid-cols-3 gap-5 items-stretch">
+          <div className="grid grid-cols-1 lg:grid-cols-2 2xl:grid-cols-3 gap-5 items-stretch">
             {routes.map((route) => (
               <RouteCard
                 key={route.id}

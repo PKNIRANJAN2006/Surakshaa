@@ -25,6 +25,7 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 import maps
 import safety_data
+import weather
 from concurrent.futures import ThreadPoolExecutor
 from alerts import active_share_token, end_sharing_soon, notify_journey_event, tracking_url
 from contacts import router as contacts_router
@@ -556,13 +557,26 @@ def search_routes(request: RouteRequest, current_user: dict = Depends(get_curren
         raise HTTPException(status_code=exc.status_code, detail=exc.message)
 
     night = safety_data.is_dark(request.travelDateTime, start.lat, start.lon)
-    contexts = None
-    if settings.safety_data_enabled:
-        # One map-data lookup per candidate route, in parallel, so it adds one wait not three.
-        client_sd = safety_data.get_client()
-        with ThreadPoolExecutor(max_workers=3) as pool:
-            contexts = list(pool.map(lambda o: client_sd.route_context(o["points"]), options))
-    routes = maps.build_route_response(options, mode, MODE_LABELS[mode], night, contexts)
+    depart = safety_data.parse_local_time(request.travelDateTime)
+    # Which stretches of each route fall after dark, at the time you would actually be there.
+    profiles = [safety_data.darkness_profile(o["points"], request.travelDateTime, o["duration_s"]) for o in options]
+
+    def look_up(i: int):
+        """Map data and weather for route i. Each part fails on its own without failing the search."""
+        o = options[i]
+        ctx = safety_data.get_client().route_context(o["points"]) if settings.safety_data_enabled else None
+        wx = None
+        if settings.weather_enabled:
+            wx = weather.assess(weather.get_client().along_route(o["points"], depart, o["duration_s"]), mode)
+        return ctx, wx
+
+    # One lookup per candidate route, in parallel, so it adds one wait and not one per route.
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        looked = list(pool.map(look_up, range(len(options))))
+    contexts = [c for c, _ in looked] if settings.safety_data_enabled else None
+    weathers = [w for _, w in looked] if settings.weather_enabled else None
+    routes = maps.build_route_response(options, mode, MODE_LABELS[mode], night, contexts,
+                                       dark_profiles=profiles, weather=weathers, depart_utc=depart)
     return {
         "source": {"label": request.source, "area": start.label, "coords": [start.lat, start.lon]},
         "destination": {"label": request.destination, "area": end.label, "coords": [end.lat, end.lon]},

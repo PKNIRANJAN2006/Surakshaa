@@ -108,6 +108,8 @@ const ROUTE_COLORS = {
   safest: '#059669',
   balanced: '#475569',
   fastest: '#2563eb',
+  alt1: '#d97706',
+  alt2: '#9333ea',
 };
 
 export default function MapView({
@@ -183,7 +185,7 @@ export default function MapView({
         {routes.map((route) => {
           if (!Array.isArray(route.waypoints) || route.waypoints.length < 2) return null;
           const isSelected = route.id === selectedRouteId;
-          const color = ROUTE_COLORS[route.type] || '#0b172a';
+          const color = ROUTE_COLORS[route.type] || '#d97706';
           return (
             <React.Fragment key={route.id}>
               {isSelected ? (

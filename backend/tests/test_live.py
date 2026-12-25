@@ -1,4 +1,5 @@
 """Phase 2: maps, contact verification, SMS alerts, live tracking, SOS."""
+import json
 import re
 
 import httpx
@@ -372,6 +373,72 @@ class TestMaps:
                         json={"source": "Indiranagar", "destination": "Koramangala", "mode": "walking"})
         assert r.status_code == 422
 
+    def test_long_trip_retries_without_alternatives(self, client, user_token):
+        """ORS refuses 'alternative routes' above 100 km (code 2004); a single route must still work."""
+        inner = ors_transport([])
+        bodies = []
+
+        def handler(request):
+            if "/v2/directions/" in request.url.path:
+                body = json.loads(request.content)
+                bodies.append(body)
+                if "alternative_routes" in body:
+                    return httpx.Response(400, json={"error": {"code": 2004, "message": "limit"}})
+            return inner(request)
+
+        maps.set_client(maps.MapsClient(transport=httpx.MockTransport(handler)))
+        r = client.post("/api/routes/search", headers=auth(user_token),
+                        json={"source": "Indiranagar", "destination": "Koramangala", "mode": "walking"})
+        assert r.status_code == 200, r.text
+        # The single-route retry has no alternatives; later calls only ask for other route styles.
+        assert "alternative_routes" in bodies[0] and all("alternative_routes" not in b for b in bodies[1:])
+
+    def test_too_far_even_for_one_route_is_422(self, client, user_token):
+        inner = ors_transport([])
+
+        def handler(request):
+            if "/v2/directions/" in request.url.path:
+                return httpx.Response(400, json={"error": {"code": 2004, "message": "limit"}})
+            return inner(request)
+
+        maps.set_client(maps.MapsClient(transport=httpx.MockTransport(handler)))
+        r = client.post("/api/routes/search", headers=auth(user_token),
+                        json={"source": "Indiranagar", "destination": "Koramangala", "mode": "walking"})
+        assert r.status_code == 422 and "too far" in r.text
+
+    def test_three_alternatives_give_a_balanced_option(self, client, user_token):
+        inner = ors_transport([])
+
+        def handler(request):
+            if "/v2/directions/" in request.url.path:
+                def feat(offset, dur, kind):
+                    return {"geometry": {"coordinates": [[p[1] + offset, p[0]] for p in ROUTE]},
+                            "properties": {"summary": {"distance": 3000 + offset * 1e5, "duration": dur},
+                                           "extras": {"waytype": {"values": [[0, 19, kind]]}}}}
+                return httpx.Response(200, json={"features": [feat(0, 600, 4), feat(0.001, 900, 1), feat(0.002, 700, 3)]})
+            return inner(request)
+
+        maps.set_client(maps.MapsClient(transport=httpx.MockTransport(handler)))
+        d = client.post("/api/routes/search", headers=auth(user_token),
+                        json={"source": "Indiranagar", "destination": "Koramangala", "mode": "walking"}).json()
+        types = [r["type"] for r in d["routes"]]
+        assert types.count("fastest") == 1 and types.count("balanced") == 1 and len(set(r["id"] for r in d["routes"])) == len(d["routes"])
+        assert sum(r["isRecommended"] for r in d["routes"]) == 1
+
+    def test_place_lookup_prefers_nearby(self, client, user_token):
+        calls = []
+        maps.set_client(maps.MapsClient(transport=httpx.MockTransport(ors_transport(calls))))
+        client.get("/api/places/search?q=Koramangala&lat=12.97&lon=77.64", headers=auth(user_token))
+        geo = [c for c in calls if c.url.path.endswith("/search")][-1]
+        assert geo.url.params["focus.point.lat"] == "12.97" and geo.url.params["focus.point.lon"] == "77.64"
+        # A typed destination is looked up near the start point.
+        calls.clear()
+        client.post("/api/routes/search", headers=auth(user_token),
+                    json={"source": "Home", "destination": "Koramangala", "mode": "walking",
+                          "sourceCoords": [12.9784, 77.6408]})
+        geo = [c for c in calls if c.url.path.endswith("/search")][-1]
+        assert geo.url.params["focus.point.lat"] == "12.9784"
+
     def test_unknown_place_is_422(self, client, user_token):
         maps.set_client(maps.MapsClient(transport=httpx.MockTransport(lambda r: httpx.Response(200, json={"features": []}))))
         r = client.post("/api/routes/search", headers=auth(user_token),
@@ -585,3 +652,161 @@ class TestSegmentsAndFacilities:
                         json={"source": "Indiranagar", "destination": "Koramangala", "mode": "walking"}).json()
         r = d["routes"][0]
         assert r["segments"] and r["safetyFacilities"][0]["type"] == "police"
+
+
+# ------------------------------------------------------------------ many options, darkness, weather
+import weather as weather_mod  # noqa: E402
+from datetime import datetime, timezone  # noqa: E402
+
+
+def variant_transport(offsets):
+    """ORS mock for a long trip: alternatives refused, each route style follows different roads."""
+    inner = ors_transport([])
+    seen = []
+
+    def handler(request):
+        if "/v2/directions/" in request.url.path:
+            body = json.loads(request.content)
+            seen.append(body)
+            if "alternative_routes" in body:
+                return httpx.Response(400, json={"error": {"code": 2004, "message": "limit"}})
+            key = body.get("preference", "fastest")
+            if body.get("options"):
+                key = "avoid-" + body["options"]["avoid_features"][0]
+            off = offsets.get(key, 0)
+            return httpx.Response(200, json={"features": [{
+                "geometry": {"coordinates": [[p[1] + off, p[0]] for p in ROUTE]},
+                "properties": {"summary": {"distance": 3000 + off * 1e5, "duration": 600 + off * 1e4},
+                               "extras": {"waytype": {"values": [[0, 19, 4 if key == "fastest" else 3]]}}}}]})
+        return inner(request)
+    return handler, seen
+
+
+class TestManyOptions:
+    def test_long_trip_still_gets_several_distinct_routes(self, client, user_token):
+        handler, seen = variant_transport({"shortest": 0.02, "recommended": 0.04, "avoid-highways": 0.06})
+        maps.set_client(maps.MapsClient(transport=httpx.MockTransport(handler)))
+        r = client.post("/api/routes/search", headers=auth(user_token),
+                        json={"source": "Indiranagar", "destination": "Koramangala", "mode": "cab"})
+        assert r.status_code == 200, r.text
+        routes = r.json()["routes"]
+        assert len(routes) == 4
+        assert len({rt["id"] for rt in routes}) == 4
+        assert sum(rt["isRecommended"] for rt in routes) == 1
+        assert {"fastest", "safest", "balanced"} <= {rt["type"] for rt in routes}
+        assert len(seen) <= 5  # one alternatives try, one plain route, at most 3 extra styles
+
+    def test_duplicate_routes_are_dropped(self, client, user_token):
+        handler, _ = variant_transport({})  # every style returns the same roads
+        maps.set_client(maps.MapsClient(transport=httpx.MockTransport(handler)))
+        r = client.post("/api/routes/search", headers=auth(user_token),
+                        json={"source": "Indiranagar", "destination": "Koramangala", "mode": "cab"})
+        assert r.status_code == 200 and len(r.json()["routes"]) == 1
+
+    def test_cards_carry_comparison_values(self, client, user_token):
+        handler, _ = variant_transport({"shortest": 0.02})
+        maps.set_client(maps.MapsClient(transport=httpx.MockTransport(handler)))
+        card = client.post("/api/routes/search", headers=auth(user_token),
+                           json={"source": "Indiranagar", "destination": "Koramangala", "mode": "cab",
+                                 "travelDateTime": "2026-12-13T22:00"}).json()["routes"][0]
+        for key in ("darkSharePct", "mainRoadPct", "isolatedPct", "scorePointsGained", "scorePointsLost",
+                    "reportCount", "worstSegment", "arrivesAt", "weather"):
+            assert key in card
+        assert card["darkSharePct"] == 100 and card["arrivesAt"] == "22:10"
+
+
+class TestDarknessAlongTheTrip:
+    def test_trip_that_ends_after_sunset_is_partly_dark(self):
+        # Bengaluru sunset is about 18:05 local. Leaving 17:30 for a 90 min trip crosses dusk.
+        pts = [[12.97 + i * 0.01, 77.59] for i in range(30)]
+        profile = safety_data.darkness_profile(pts, "2026-12-13T17:30", 90 * 60)
+        share = safety_data.dark_share(profile)
+        assert profile[0] is False and profile[-1] is True and 0 < share < 1
+
+    def test_midday_and_midnight_trips(self):
+        pts = [[12.97, 77.59], [13.0, 77.6]]
+        assert safety_data.dark_share(safety_data.darkness_profile(pts, "2026-12-13T12:00", 1800)) == 0
+        assert safety_data.dark_share(safety_data.darkness_profile(pts, "2026-12-13T23:30", 1800)) == 1
+
+    def test_penalty_grows_with_dark_share(self):
+        ctx = ctx_for(lamps(20) + ways(1, 6))
+        scores = [total(ctx, dark=d) for d in (0.0, 0.5, 1.0)]
+        assert scores[0] > scores[1] > scores[2]
+        assert total(ctx, dark=True) == total(ctx, dark=1.0)
+
+    def test_segments_follow_the_dark_profile(self):
+        long_route = [[12.97 + i * 0.002, 77.59] for i in range(40)]
+        segs = safety_data.build_segments(long_route, [[0, 39, 3]], None, 0.5, dark_profile=[False] * 6 + [True] * 6)
+        assert segs[0]["dark"] is False and segs[-1]["dark"] is True and segs[0]["score"] > segs[-1]["score"]
+
+
+class TestLongRouteSampling:
+    LONG = [[12.0 + i * 0.05, 76.5 + i * 0.01] for i in range(40)]  # ~215 km
+
+    def test_long_trip_is_sampled_not_skipped(self):
+        queries = []
+
+        def handler(request):
+            queries.append(request.content.decode())
+            return httpx.Response(200, json={"elements": lamps(30) + ways(8, 2)})
+        c = safety_data.SafetyDataClient(transport=httpx.MockTransport(handler))
+        ctx = c.route_context(self.LONG)
+        assert ctx.available and ctx.sampled_km and ctx.sampled_km < ctx.total_km
+        assert len(queries) == 1  # one combined request, not one per stretch
+        assert any("sample stretches" in n for n in ctx.notes)
+
+    def test_windows_are_spread_along_the_route(self):
+        windows, km = safety_data.sample_windows(self.LONG)
+        assert len(windows) == safety_data.SAMPLE_WINDOWS and km > 5
+        assert windows[0][0][0] < windows[-1][0][0]
+
+
+class TestWeather:
+    @staticmethod
+    def forecast(code=0, rain=0.0, vis=20000, gust=10.0, when=None):
+        when = when or datetime.now(timezone.utc)
+        hour = when.strftime("%Y-%m-%dT%H:00")
+
+        def handler(request):
+            n = len(request.url.params["latitude"].split(","))
+            one = {"hourly": {"time": [hour], "precipitation": [rain], "weather_code": [code],
+                              "visibility": [vis], "wind_gusts_10m": [gust]}}
+            return httpx.Response(200, json=[one] * n if n > 1 else one)
+        return handler
+
+    def samples(self, **kw):
+        now = datetime.now(timezone.utc)
+        c = weather_mod.WeatherClient(transport=httpx.MockTransport(self.forecast(when=now, **kw)))
+        return c.along_route(ROUTE, now, 0)
+
+    def test_clear_weather_changes_nothing(self):
+        r = weather_mod.assess(self.samples(), "walking")
+        assert r["available"] and r["factors"] == [] and r["summary"]["impactPoints"] == 0
+
+    def test_heavy_rain_hurts_walkers_more_than_cab_riders(self):
+        walk = weather_mod.assess(self.samples(code=65, rain=9.0), "walking")["summary"]["impactPoints"]
+        cab = weather_mod.assess(self.samples(code=65, rain=9.0), "cab")["summary"]["impactPoints"]
+        assert walk < cab < 0
+
+    def test_storm_fog_and_wind_are_listed_and_capped(self):
+        r = weather_mod.assess(self.samples(code=95, rain=12, vis=300, gust=80), "scooter")
+        assert {f["label"] for f in r["factors"]} >= {"Thunderstorm", "Fog or low visibility", "Strong wind gusts"}
+        assert r["summary"]["impactPoints"] >= -weather_mod.MAX_WEATHER_PENALTY
+
+    def test_unavailable_forecast_is_not_an_error(self):
+        c = weather_mod.WeatherClient(transport=httpx.MockTransport(lambda req: httpx.Response(500)))
+        r = weather_mod.assess(c.along_route(ROUTE, datetime.now(timezone.utc), 600), "walking")
+        assert r["available"] is False and r["note"]
+
+    def test_dates_outside_the_forecast_window_are_skipped(self):
+        c = weather_mod.WeatherClient(transport=httpx.MockTransport(self.forecast()))
+        far = datetime(2031, 1, 1, tzinfo=timezone.utc)
+        assert c.along_route(ROUTE, far, 600) is None
+
+    def test_weather_lowers_the_card_score(self):
+        opt = [{"points": ROUTE, "distance_m": 3000, "duration_s": 600, "waytypes": [[0, 19, 3]]}]
+        wx = weather_mod.assess(self.samples(code=65, rain=9.0), "walking")
+        dry = maps.build_route_response(opt, "walking", "Walking", False)[0]
+        wet = maps.build_route_response(opt, "walking", "Walking", False, weather=[wx])[0]
+        assert wet["estimatedSafetyScore"] < dry["estimatedSafetyScore"]
+        assert wet["weather"]["label"] == "Heavy rain"
