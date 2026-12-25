@@ -120,6 +120,19 @@ export default function RouteComparison() {
           showFacilityFilters={true}
         />
 
+        {routes.length > 1 && routes.every((r) => r.scoreBasis === 'heuristic') ? (
+          <p className="rounded-lg border border-amber-200 bg-amber-50 px-4 py-3 text-xs text-amber-900">
+            Live map data (lights, shops, stations, 24/7 places) could not be loaded for this trip, so these scores use road
+            types and time only. Routes on similar roads will then score alike. Try again in a minute.
+          </p>
+        ) : routes.length > 1 &&
+          Math.max(...routes.map((r) => r.estimatedSafetyScore)) - Math.min(...routes.map((r) => r.estimatedSafetyScore)) <= 2 ? (
+          <p className="rounded-lg border border-slate-200 bg-slate-50 px-4 py-3 text-xs text-slate-700">
+            These routes score almost the same because they run along similar roads with similar places around them. Use the
+            table below to compare time, daylight, weather and nearby open places.
+          </p>
+        ) : null}
+
         <ComparisonTable routes={routes} activeId={activeRoute?.id} onPick={handlePreview} />
 
         {/* Route Comparison Cards */}

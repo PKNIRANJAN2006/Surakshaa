@@ -184,7 +184,7 @@ class MapsClient:
             "coordinates": [[start.lon, start.lat], [end.lon, end.lat]],
             "preference": "fastest",
             "instructions": False,
-            "extra_info": ["waytype"],
+            "extra_info": ["waytype", "surface"],
         }
         alternatives = {"alternative_routes": {"target_count": 3, "weight_factor": 1.6, "share_factor": 0.6}}
         try:
@@ -232,6 +232,7 @@ class MapsClient:
                         "distance_m": float(summary["distance"]),
                         "duration_s": float(summary["duration"]),
                         "waytypes": feature["properties"].get("extras", {}).get("waytype", {}).get("values", []),
+                        "surface": feature["properties"].get("extras", {}).get("surface", {}).get("values", []),
                     }
                 )
             except (KeyError, TypeError, ValueError, IndexError):
@@ -288,6 +289,31 @@ def way_shares(waytypes: list, total_points: int) -> tuple[float, float]:
     return main / covered, isolated / covered
 
 
+_UNPAVED = {2, 8, 9, 10, 11, 12, 13, 15, 16, 17, 18}   # ORS surface codes: unpaved, gravel, dirt, sand, grass...
+
+
+def unpaved_share(surface: list) -> float:
+    covered = unpaved = 0
+    for item in surface or []:
+        try:
+            start, end, kind = int(item[0]), int(item[1]), int(item[2])
+        except (TypeError, ValueError, IndexError):
+            continue
+        covered += max(0, end - start)
+        if kind in _UNPAVED:
+            unpaved += max(0, end - start)
+    return unpaved / covered if covered else 0.0
+
+
+def share_off_route(route_points: list, other_points: list) -> float:
+    """Fraction of ``route_points`` that is more than 300 m away from the ``other_points`` road."""
+    from geo import distance_to_polyline_m
+    step = max(1, len(route_points) // 15)
+    sample = route_points[::step]
+    far = sum(1 for p in sample if (distance_to_polyline_m((p[0], p[1]), other_points) or 0) > 300)
+    return far / len(sample) if sample else 0.0
+
+
 def is_night(travel_datetime: str | None) -> bool:
     """Treat 8 pm - 5 am as night. Without a time, assume evening (the cautious choice)."""
     if not travel_datetime:
@@ -328,6 +354,10 @@ def build_route_response(
         wx = weather[i] if weather and i < len(weather) else None
         base = safety_estimate(opt["waytypes"], len(opt["points"]), False)
         factors = score_factors(ctx, share) + (wx["factors"] if wx else [])
+        unpaved = unpaved_share(opt.get("surface"))
+        if unpaved >= 0.05:
+            factors.append({"label": "Unpaved surface", "points": -min(6, max(1, round(unpaved * 10))),
+                            "detail": f"{round(unpaved * 100)}% of the route is gravel, dirt, sand or grass."})
         score = int(max(25, min(95, base + sum(f["points"] for f in factors))))
         segments = build_segments(opt["points"], opt["waytypes"], ctx, share, dark_profile=profile)
         if wx and wx["factors"]:
@@ -336,7 +366,7 @@ def build_route_response(
             for seg in segments:
                 seg["score"] = int(max(25, min(95, seg["score"] + wpts)))
                 seg["risk"] = risk_level(seg["score"])
-        scored.append({**opt, "score": score, "factors": factors, "ctx": ctx, "dark_share": share, "weather": wx,
+        scored.append({**opt, "unpaved": unpaved, "score": score, "factors": factors, "ctx": ctx, "dark_share": share, "weather": wx,
                        "lighting": lighting_coverage_pct(ctx), "segments": segments,
                        "facilities": facilities_for(opt["points"], ctx),
                        "minutes": max(1, round(opt["duration_s"] / 60))})
@@ -411,6 +441,10 @@ def build_route_response(
             "reportCount": sum(n for _, n in route["ctx"].reports) if route["ctx"] is not None else 0,
             "worstSegment": {"name": worst_seg["name"], "score": worst_seg["score"]} if worst_seg else None,
             "arrivesAt": arrives,
+            "unpavedPct": round(route["unpaved"] * 100),
+            "mappedPlaces": route["ctx"].mapped_places if route["ctx"] is not None and route["ctx"].available else None,
+            "open24Count": route["ctx"].open24 if route["ctx"] is not None and route["ctx"].available else None,
+            "differsFromFastestPct": 0 if route is fastest else round(share_off_route(route["points"], fastest["points"]) * 100),
         }
 
     # A third, "balanced" option when the service found another distinct route: the one whose

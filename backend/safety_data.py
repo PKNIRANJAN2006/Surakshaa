@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import logging
 import math
+import threading
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 
@@ -112,6 +113,13 @@ class RouteContext:
     nightlife: int = 0                      # bars, pubs, nightclubs, alcohol shops
     derelict: int = 0                       # abandoned, construction, brownfield land
     bus_stops: int = 0
+    stations: int = 0                       # railway, metro and bus stations
+    fuel: int = 0                           # petrol stations
+    eateries: int = 0                       # restaurants, cafes, cinemas, markets
+    cameras: int = 0                        # mapped CCTV / surveillance
+    open24: int = 0                         # places whose opening_hours is tagged 24/7
+    active_land: int = 0                    # residential, commercial, retail land use
+    quiet_land: int = 0                     # farmland, forest, quarry, industrial, military
     reports: list[tuple[str, int]] = field(default_factory=list)  # (category, count)
     notes: list[str] = field(default_factory=list)
     # Kept so the route can be cut into segments and facilities shown on the map.
@@ -128,6 +136,18 @@ class RouteContext:
     @property
     def lamps_per_km(self) -> float | None:
         return self.lamps / self.length_km if self.length_km > 0.2 else None
+
+    @property
+    def activity_per_km(self) -> float | None:
+        """Places people go to (shops, food, stops, stations, petrol) per km of route."""
+        if self.length_km <= 0.2:
+            return None
+        return (self.shops + self.eateries + self.bus_stops + self.stations + self.fuel) / self.length_km
+
+    @property
+    def mapped_places(self) -> int:
+        return (self.lamps + self.lit_ways + self.unlit_ways + self.shops + self.eateries + self.bus_stops
+                + self.stations + self.fuel + self.help_points + self.nightlife + self.cameras)
 
     @property
     def has_lighting_data(self) -> bool:
@@ -157,6 +177,13 @@ def build_query(lines: list[list[list[float]]] | list[list[float]], timeout: int
             f'nwr(around:50,{line})["highway"="construction"];',
             f'nwr(around:60,{line})["landuse"~"^(construction|brownfield)$"];',
             f'node(around:60,{line})["highway"="bus_stop"];',
+            f'nwr(around:150,{line})["railway"~"^(station|halt)$"];',
+            f'nwr(around:150,{line})["amenity"="bus_station"];',
+            f'nwr(around:100,{line})["amenity"="fuel"];',
+            f'nwr(around:100,{line})["amenity"~"^(restaurant|cafe|fast_food|cinema|marketplace)$"];',
+            f'node(around:60,{line})["man_made"="surveillance"];',
+            f'nwr(around:30,{line})["landuse"~"^(residential|commercial|retail|farmland|forest|quarry|industrial|military)$"];',
+            f'nwr(around:30,{line})["natural"="wood"];',
         ])
     return f"[out:json][timeout:{timeout}];(" + "".join(parts) + ");out tags center;"
 
@@ -207,6 +234,10 @@ def element_position(el: dict) -> tuple[float, float] | None:
     return None
 
 
+def is_open_24_7(tags: dict) -> bool:
+    return "24/7" in str(tags.get("opening_hours", "")).replace(" ", "")
+
+
 def _classify(elements: list[dict], ctx: RouteContext) -> None:
     seen: set[tuple] = set()
     for el in elements:
@@ -236,6 +267,21 @@ def _classify(elements: list[dict], ctx: RouteContext) -> None:
             ctx.derelict += 1
         if tags.get("highway") == "bus_stop":
             ctx.bus_stops += 1
+        if tags.get("railway") in ("station", "halt") or amenity == "bus_station":
+            ctx.stations += 1
+        if amenity == "fuel":
+            ctx.fuel += 1
+        if amenity in ("restaurant", "cafe", "fast_food", "cinema", "marketplace"):
+            ctx.eateries += 1
+        if tags.get("man_made") == "surveillance":
+            ctx.cameras += 1
+        if is_open_24_7(tags):
+            ctx.open24 += 1
+        landuse = tags.get("landuse")
+        if landuse in ("residential", "commercial", "retail"):
+            ctx.active_land += 1
+        elif landuse in ("farmland", "forest", "quarry", "industrial", "military") or tags.get("natural") == "wood":
+            ctx.quiet_land += 1
 
 
 def _community_reports(points: list[list[float]]) -> list[tuple[str, float, float]]:
@@ -270,6 +316,22 @@ class SafetyDataClient:
         self._client = httpx.Client(transport=transport, timeout=httpx.Timeout(32.0, connect=5.0),
                                     headers={"User-Agent": "SurakshaRoute/1.0 (route safety estimate)"})
         self._cache: dict[tuple, tuple[float, RouteContext]] = {}
+        self._slots = threading.Semaphore(2)
+
+    def _overpass(self, query: str) -> list[dict]:
+        """Try each configured Overpass server in turn; the public ones are often busy."""
+        last: Exception = httpx.HTTPError("no Overpass server configured")
+        for url in [u.strip() for u in settings.overpass_url.split(",") if u.strip()]:
+            try:
+                with self._slots:  # the public servers refuse more than a couple of parallel requests
+                    response = self._client.post(url, data={"data": query})
+                if response.status_code != 200:
+                    raise httpx.HTTPError(f"HTTP {response.status_code}")
+                return response.json().get("elements", [])
+            except (httpx.HTTPError, ValueError) as exc:
+                log.warning("Overpass server %s failed: %s", url.split("/")[2] if "//" in url else url, type(exc).__name__)
+                last = exc
+        raise last
 
     def route_context(self, points: list[list[float]]) -> RouteContext:
         ctx = RouteContext()
@@ -304,10 +366,7 @@ class SafetyDataClient:
 
         try:
             query = build_query(query_lines, timeout=28) if query_lines else build_query(line)
-            response = self._client.post(settings.overpass_url, data={"data": query})
-            if response.status_code != 200:
-                raise httpx.HTTPError(f"HTTP {response.status_code}")
-            elements = response.json().get("elements", [])
+            elements = self._overpass(query)
         except (httpx.HTTPError, ValueError) as exc:
             log.warning("Overpass lookup failed: %s", type(exc).__name__)
             ctx.notes.append("Live map data could not be loaded, so this score uses road types and time only.")
@@ -369,6 +428,27 @@ def score_factors(ctx: RouteContext | None, dark: bool | float) -> list[dict]:
         if ctx.nightlife:
             factors.append({"label": "Bars or alcohol outlets", "points": -round(1 + 3 * d),
                             "detail": f"{ctx.nightlife} within 100 m. Can mean more late-night crowding."})
+        act = ctx.activity_per_km
+        if act is not None and act >= 0.5:
+            pts = round(min(6, act * 1.5) * (0.6 + 0.4 * d))
+            if pts:
+                factors.append({"label": "People around", "points": pts,
+                                "detail": f"About {act:.1f} shops, food places, stations or stops per km: more chance of people nearby."})
+        elif act is not None and act < 0.3 and night and ctx.mapped_places >= 10 and ctx.length_km >= 1:
+            factors.append({"label": "Very quiet stretch", "points": -3,
+                            "detail": "Few places that draw people are mapped along this route, and it is dark."})
+        if ctx.open24:
+            factors.append({"label": "Open 24/7 places", "points": min(4, 2 * ctx.open24),
+                            "detail": f"{ctx.open24} place(s) tagged as open 24 hours next to the route."})
+        if ctx.cameras:
+            factors.append({"label": "Cameras mapped", "points": min(3, ctx.cameras),
+                            "detail": f"{ctx.cameras} surveillance camera(s) mapped near the route."})
+        land = ctx.active_land + ctx.quiet_land
+        if land >= 3:
+            share_active = ctx.active_land / land
+            factors.append({"label": "Surroundings", "points": round((share_active - 0.5) * (4 + 8 * d)),
+                            "detail": f"{round(share_active * 100)}% of mapped land next to the route is homes, offices or shops "
+                                      "(the rest is farmland, forest, industry or similar)."})
         if ctx.derelict:
             factors.append({"label": "Abandoned or construction land", "points": -min(8, 4 * ctx.derelict),
                             "detail": f"{ctx.derelict} such place(s) next to the route."})
@@ -405,11 +485,15 @@ def set_client(client: SafetyDataClient | None) -> None:
 # ---------------------------------------------------------------------------
 # Facilities to draw on the map
 # ---------------------------------------------------------------------------
-FACILITY_LIMIT = 40
+FACILITY_LIMIT = 60
 
 
 def facilities_for(points: list[list[float]], ctx: RouteContext | None) -> list[dict]:
-    """Police stations, hospitals, pharmacies, bus stops and shops next to the route."""
+    """Police, hospitals, pharmacies, stations, petrol stations, bus stops and shops next to the route.
+
+    ``open24`` is true only when OpenStreetMap tags the place as open 24/7. Missing hours are
+    shown as "not mapped", never guessed.
+    """
     if ctx is None or not ctx.available:
         return []
     kinds = {
@@ -417,6 +501,8 @@ def facilities_for(points: list[list[float]], ctx: RouteContext | None) -> list[
         "hospital": ("hospital", "Hospital"),
         "clinic": ("hospital", "Clinic"),
         "pharmacy": ("kiosk", "Pharmacy"),
+        "fuel": ("kiosk", "Petrol station"),
+        "bus_station": ("transit", "Bus station"),
     }
     out = []
     for el in ctx.elements:
@@ -427,6 +513,9 @@ def facilities_for(points: list[list[float]], ctx: RouteContext | None) -> list[
         kind = None
         if tags.get("amenity") in kinds:
             kind = kinds[tags["amenity"]]
+        elif tags.get("railway") in ("station", "halt"):
+            label = "Metro station" if tags.get("station") in ("subway", "light_rail") else "Railway station"
+            kind = ("transit", label)
         elif tags.get("highway") == "bus_stop":
             kind = ("transit", "Bus stop")
         elif tags.get("shop") in ("convenience", "supermarket", "mall"):
@@ -434,18 +523,21 @@ def facilities_for(points: list[list[float]], ctx: RouteContext | None) -> list[
         if kind is None:
             continue
         away = distance_to_polyline_m(pos, points)
+        open24 = is_open_24_7(tags)
+        important = kind[0] in ("police", "hospital") or kind[1] in ("Railway station", "Metro station", "Bus station")
         out.append({
             "id": f"{el.get('type', 'n')}-{el.get('id')}",
             "type": kind[0],
             "typeLabel": kind[1],
             "name": str(tags.get("name") or kind[1])[:80],
-            "hours": str(tags.get("opening_hours") or "Hours not mapped")[:80],
+            "hours": "Open 24/7 (from OpenStreetMap)" if open24 else str(tags.get("opening_hours") or "Hours not mapped")[:80],
+            "open24": open24,
             "distanceText": f"About {round(away / 10) * 10} m from the route",
             "coords": [pos[0], pos[1]],
             "_away": away,
-            "_prio": 0 if kind[0] in ("police", "hospital") else 1,
+            "_prio": 0 if important else 1 if open24 else 2,
         })
-    # Keep the important ones first, then the closest.
+    # Important places and 24/7 places first, then the closest.
     out.sort(key=lambda f: (f["_prio"], f["_away"]))
     out = out[:FACILITY_LIMIT]
     for f in out:

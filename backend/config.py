@@ -208,7 +208,7 @@ def load_settings() -> Settings:
         ors_geocode_url=os.getenv("ORS_GEOCODE_URL", "https://api.heigit.org/pelias/v1").strip().rstrip("/"),
         ors_country=os.getenv("ORS_COUNTRY", "IN").strip(),
         safety_data_enabled=os.getenv("SAFETY_DATA_ENABLED", "true").strip().lower() not in ("0", "false", "no"),
-        overpass_url=os.getenv("OVERPASS_URL", "https://overpass-api.de/api/interpreter").strip(),
+        overpass_url=os.getenv("OVERPASS_URL", "https://overpass-api.de/api/interpreter,https://overpass.kumi.systems/api/interpreter").strip(),
         weather_enabled=os.getenv("WEATHER_ENABLED", "true").strip().lower() not in ("0", "false", "no"),
         weather_url=os.getenv("WEATHER_URL", "https://api.open-meteo.com/v1/forecast").strip(),
         local_utc_offset_minutes=_env_int("LOCAL_UTC_OFFSET_MINUTES", 330, -720, 840),

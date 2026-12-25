@@ -810,3 +810,65 @@ class TestWeather:
         wet = maps.build_route_response(opt, "walking", "Walking", False, weather=[wx])[0]
         assert wet["estimatedSafetyScore"] < dry["estimatedSafetyScore"]
         assert wet["weather"]["label"] == "Heavy rain"
+
+
+# ------------------------------------------------------------------ places around the route
+def node(i, **tags):
+    return {"type": "node", "id": 900 + i, "lat": 12.975, "lon": 77.595, "tags": tags}
+
+
+class TestSurroundings:
+    def test_busy_surroundings_score_higher_than_empty_ones(self):
+        busy = ctx_for(lamps(12) + [node(i, shop="convenience") for i in range(6)]
+                       + [node(10 + i, amenity="cafe") for i in range(4)])
+        bare = ctx_for(lamps(12))
+        assert total(busy, dark=True) > total(bare, dark=True)
+        assert "People around" in [f["label"] for f in safety_data.score_factors(busy, True)]
+
+    def test_open_24_7_places_and_cameras_add_points(self):
+        ctx = ctx_for(lamps(12) + [node(1, amenity="pharmacy", opening_hours="24/7"),
+                                   node(2, man_made="surveillance")])
+        labels = {f["label"]: f["points"] for f in safety_data.score_factors(ctx, True)}
+        assert labels["Open 24/7 places"] > 0 and labels["Cameras mapped"] > 0
+
+    def test_farmland_lowers_and_housing_raises(self):
+        homes = ctx_for(lamps(12) + [node(i, landuse="residential") for i in range(4)])
+        fields = ctx_for(lamps(12) + [node(i, landuse="farmland") for i in range(4)])
+        assert total(homes, dark=True) > total(fields, dark=True)
+
+    def test_facilities_mark_24_7_only_when_tagged(self):
+        ctx = ctx_for([node(1, amenity="fuel", name="Night Pump", opening_hours="24/7"),
+                       node(2, amenity="fuel", name="Day Pump", opening_hours="Mo-Su 06:00-22:00"),
+                       node(3, railway="station", name="City Junction"),
+                       node(4, amenity="police")])
+        by_name = {f["name"]: f for f in safety_data.facilities_for(ROUTE, ctx)}
+        assert by_name["Night Pump"]["open24"] is True and by_name["Day Pump"]["open24"] is False
+        assert by_name["City Junction"]["type"] == "transit" and by_name["City Junction"]["typeLabel"] == "Railway station"
+        assert by_name["Police station"]["hours"] == "Hours not mapped"
+
+    def test_next_overpass_server_is_tried_when_one_fails(self, setting):
+        setting("overpass_url", "https://one.test/api,https://two.test/api")
+        hosts = []
+
+        def handler(request):
+            hosts.append(request.url.host)
+            return httpx.Response(504) if request.url.host == "one.test" else httpx.Response(200, json={"elements": lamps(5)})
+        c = safety_data.SafetyDataClient(transport=httpx.MockTransport(handler))
+        ctx = c.route_context(ROUTE)
+        assert ctx.available and hosts == ["one.test", "two.test"]
+
+
+class TestSurfaceAndDifference:
+    def test_unpaved_share_lowers_score(self):
+        opt = {"points": ROUTE, "distance_m": 3000, "duration_s": 600, "waytypes": [[0, 19, 3]]}
+        paved = maps.build_route_response([{**opt, "surface": [[0, 19, 1]]}], "walking", "Walking", False)[0]
+        dirt = maps.build_route_response([{**opt, "surface": [[0, 19, 11]]}], "walking", "Walking", False)[0]
+        assert dirt["estimatedSafetyScore"] < paved["estimatedSafetyScore"] and dirt["unpavedPct"] == 100
+
+    def test_cards_say_how_different_each_route_is(self, client, user_token):
+        handler, _ = variant_transport({"shortest": 0.02})
+        maps.set_client(maps.MapsClient(transport=httpx.MockTransport(handler)))
+        routes = client.post("/api/routes/search", headers=auth(user_token),
+                             json={"source": "Indiranagar", "destination": "Koramangala", "mode": "cab"}).json()["routes"]
+        by_type = {r["type"]: r["differsFromFastestPct"] for r in routes}
+        assert by_type["fastest"] == 0 and max(by_type.values()) > 50

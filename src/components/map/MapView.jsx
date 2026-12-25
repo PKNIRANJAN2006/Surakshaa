@@ -37,7 +37,7 @@ const DEVIATION_GPS_ICON = createDivIcon(
   [16, 16]
 );
 
-function getFacilityIcon(type) {
+function getFacilityIcon(type, open24 = false) {
   const palette = {
     police: { bg: '#0b172a', label: 'P' },
     hospital: { bg: '#dc2626', label: '+' },
@@ -46,7 +46,7 @@ function getFacilityIcon(type) {
   };
   const cfg = palette[type] || palette.kiosk;
   return createDivIcon(
-    `<div style="width:22px;height:22px;border-radius:6px;background:${cfg.bg};border:2px solid #ffffff;box-shadow:0 2px 6px rgba(15,23,42,0.3);display:flex;align-items:center;justify-content:center;color:#fff;font-weight:700;font-size:11px;font-family:Plus Jakarta Sans,sans-serif;">${cfg.label}</div>`,
+    `<div style="width:22px;height:22px;border-radius:6px;background:${cfg.bg};border:2px solid #ffffff;box-shadow:0 2px 6px rgba(15,23,42,0.3);display:flex;align-items:center;justify-content:center;color:#fff;font-weight:700;font-size:11px;font-family:Plus Jakarta Sans,sans-serif;position:relative;${open24 ? 'outline:2px solid #f59e0b;' : ''}">${cfg.label}${open24 ? '<span style="position:absolute;top:-9px;right:-12px;background:#f59e0b;color:#111827;border-radius:6px;padding:0 3px;font-size:8px;line-height:12px;">24/7</span>' : ''}</div>`,
     [22, 22],
     [11, 11]
   );
@@ -133,6 +133,7 @@ export default function MapView({
     transit: true,
     kiosk: true,
   });
+  const [only24, setOnly24] = useState(false);
 
   const focusLat = focusPoint ? focusPoint[0] : null;
   const focusLon = focusPoint ? focusPoint[1] : null;
@@ -155,8 +156,8 @@ export default function MapView({
   }, [routes, selectedRouteId, source, destination, focusLat, focusLon]);
 
   const filteredFacilities = useMemo(
-    () => facilities.filter((fac) => visibleLayers[fac.type]),
-    [facilities, visibleLayers]
+    () => facilities.filter((fac) => visibleLayers[fac.type] && (!only24 || fac.open24)),
+    [facilities, visibleLayers, only24]
   );
 
   const toggleLayer = (type) => {
@@ -279,12 +280,12 @@ export default function MapView({
         ) : null}
 
         {filteredFacilities.map((fac) => (
-          <Marker key={fac.id} position={fac.coords} icon={getFacilityIcon(fac.type)}>
+          <Marker key={fac.id} position={fac.coords} icon={getFacilityIcon(fac.type, fac.open24)}>
             <Popup className="sr-leaflet-popup">
               <div className="space-y-0.5">
                 <p className="text-xs font-semibold text-slate-500">{fac.typeLabel}</p>
                 <p className="font-bold text-slate-900">{fac.name}</p>
-                <p className="text-xs text-slate-600">{fac.hours}</p>
+                <p className={`text-xs ${fac.open24 ? 'font-semibold text-amber-700' : 'text-slate-600'}`}>{fac.hours}</p>
                 {fac.distanceText ? (
                   <p className="text-xs font-medium text-emerald-700">{fac.distanceText}</p>
                 ) : null}
@@ -358,6 +359,19 @@ export default function MapView({
           >
             <Store className="h-3.5 w-3.5" />
             Safe Kiosks
+          </button>
+          <button
+            type="button"
+            onClick={() => setOnly24((v) => !v)}
+            aria-pressed={only24}
+            title="Show only places tagged as open 24 hours on OpenStreetMap"
+            className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium shadow-sm transition-colors ${
+              only24
+                ? 'border-amber-500 bg-amber-500 text-slate-900'
+                : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+            }`}
+          >
+            Open 24/7 only
           </button>
         </div>
       ) : null}
