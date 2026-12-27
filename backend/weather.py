@@ -23,7 +23,6 @@ SAMPLES = 4
 FORECAST_DAYS = 15
 # How exposed each mode is to bad weather.
 MODE_EXPOSURE = {"walking": 1.0, "cycling": 1.5, "scooter": 1.5, "transit": 0.8, "cab": 0.6}
-MAX_WEATHER_PENALTY = 14
 
 _CODE_TEXT = {
     0: "Clear", 1: "Mostly clear", 2: "Partly cloudy", 3: "Overcast", 45: "Fog", 48: "Fog",
@@ -100,58 +99,59 @@ class WeatherClient:
 
 
 def assess(samples: list[dict] | None, mode: str) -> dict:
-    """Turn forecast samples into score factors and a short summary for the route card."""
+    """Turn forecast samples into a 0-100 weather penalty and a short summary for the route card.
+
+    ``severity`` (0-1) is how bad the weather is for anyone outdoors; ``penalty`` is that, scaled by
+    how exposed the travel mode is. scoring.py uses ``severity`` to decide how much shelter matters.
+    """
     if not samples:
-        return {"available": False, "factors": [], "summary": None,
+        return {"available": False, "reasons": [], "summary": None, "severity": 0.0, "penalty": 0.0,
                 "note": "Weather could not be checked for this time, so the score has no weather in it."}
     w = MODE_EXPOSURE.get(mode, 1.0)
     rain = max(s["precip_mm"] for s in samples)
     gust = max(s["gust_kmh"] for s in samples)
     vis_vals = [s["visibility_m"] for s in samples if s["visibility_m"] is not None]
     vis = min(vis_vals) if vis_vals else None
-    worst = max(samples, key=lambda s: (s["code"] or 0) if (s["code"] or 0) >= 45 else -1) if any(
-        (s["code"] or 0) >= 45 for s in samples) else samples[0]
-    storm = any((s["code"] or 0) >= 95 for s in samples)
-    fog = any(s["code"] in (45, 48) for s in samples) or (vis is not None and vis < 1000)
+    codes = [s["code"] or 0 for s in samples]
+    storm = any(c >= 95 for c in codes)
+    fog = any(c in (45, 48) for c in codes) or (vis is not None and vis < 1000)
+    worst_code = max((c for c in codes if c >= 45), default=codes[0])
 
-    factors = []
-
-    def add(label, pts, detail):
-        pts = -round(pts * w)
-        if pts:
-            factors.append({"label": label, "points": pts, "detail": detail})
-
+    pen, reasons = 0.0, []
     if storm:
-        add("Thunderstorm", 6, "A thunderstorm is forecast on part of the trip.")
+        pen += 45
+        reasons.append("A thunderstorm is forecast on part of the trip")
     elif rain >= 7.5:
-        add("Heavy rain", 6, f"Up to {rain:.0f} mm of rain per hour is forecast.")
+        pen += 35
+        reasons.append(f"Heavy rain, up to {rain:.0f} mm per hour")
     elif rain >= 2.5:
-        add("Rain", 3, f"Up to {rain:.1f} mm of rain per hour is forecast.")
+        pen += 18
+        reasons.append(f"Rain, up to {rain:.1f} mm per hour")
     elif rain >= 0.5:
-        add("Light rain", 1, f"Up to {rain:.1f} mm of rain per hour is forecast.")
+        pen += 6
+        reasons.append(f"Light rain, up to {rain:.1f} mm per hour")
     if fog:
-        add("Fog or low visibility", 5, f"Visibility may drop to about {(vis or 0) / 1000:.1f} km.")
+        pen += 30
+        reasons.append(f"Fog or low visibility, down to about {(vis or 0) / 1000:.1f} km")
     elif vis is not None and vis < 4000:
-        add("Reduced visibility", 2, f"Visibility may drop to about {vis / 1000:.1f} km.")
+        pen += 10
+        reasons.append(f"Reduced visibility, about {vis / 1000:.1f} km")
     if gust >= 60:
-        add("Strong wind gusts", 4, f"Gusts up to {gust:.0f} km/h.")
+        pen += 25
+        reasons.append(f"Strong gusts up to {gust:.0f} km/h")
     elif gust >= 40:
-        add("Gusty wind", 2, f"Gusts up to {gust:.0f} km/h.")
-
-    total = sum(f["points"] for f in factors)
-    if total < -MAX_WEATHER_PENALTY:
-        scale = MAX_WEATHER_PENALTY / -total
-        for f in factors:
-            f["points"] = -max(1, round(-f["points"] * scale))
-        total = sum(f["points"] for f in factors)
+        pen += 10
+        reasons.append(f"Gusty wind up to {gust:.0f} km/h")
+    pen = min(100.0, pen)
     summary = {
-        "label": "Thunderstorm" if storm else "Fog" if fog else code_text(worst["code"]),
+        "label": "Thunderstorm" if storm else "Fog" if fog else code_text(worst_code),
         "maxRainMmPerHour": round(rain, 1),
         "maxGustKmh": round(gust),
         "minVisibilityKm": round(vis / 1000, 1) if vis is not None else None,
-        "impactPoints": total,
+        "impactPoints": 0,   # filled in from the score breakdown by maps.build_route_response
     }
-    return {"available": True, "factors": factors, "summary": summary, "note": None}
+    return {"available": True, "reasons": reasons, "summary": summary, "note": None,
+            "severity": min(1.0, pen / 45), "penalty": min(70.0, pen * w)}
 
 
 _client: WeatherClient | None = None

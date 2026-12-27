@@ -26,15 +26,16 @@ export default function RouteCard({
         <div className="space-y-1 min-w-0">
           {isSafest ? (
             <p className="text-xs font-semibold text-emerald-700">
-              Recommended Safety-Prioritized Option
+              #1 for safety · recommended{route.isFastest ? ' · also the fastest' : ''}
             </p>
           ) : (
             <p className="text-xs font-medium text-slate-500">
+              {route.safetyRank ? `#${route.safetyRank} for safety · ` : ''}
               {route.type === 'fastest'
-                ? 'Shortest Travel Time Option'
+                ? 'Shortest travel time'
                 : route.type === 'balanced'
-                ? 'Best Trade-off Between Time and Safety'
-                : 'Another Road Option'}
+                ? 'Best trade-off between time and safety'
+                : 'Another road option'}
             </p>
           )}
           <h3 className="text-lg font-bold text-slate-900 leading-snug">{route.name}</h3>
@@ -71,6 +72,29 @@ export default function RouteCard({
         </div>
       </div>
 
+      {route.dimensions?.length ? (
+        <div className="mt-4 space-y-1.5" aria-label="Safety breakdown">
+          <p className="text-xs font-semibold text-slate-800">Safety breakdown (0 to 100 for each side)</p>
+          {route.dimensions.map((d) => (
+            <div key={d.key} className="text-xs" title={d.detail}>
+              <div className="flex items-center justify-between gap-2 text-slate-600">
+                <span className={d.label === route.weakestSide ? 'font-semibold text-slate-900' : ''}>
+                  {d.label}
+                  {d.label === route.weakestSide ? ' (weakest)' : ''}
+                </span>
+                <span className="font-mono-tabular font-semibold text-slate-900">{d.score}</span>
+              </div>
+              <div className="mt-0.5 h-1.5 w-full overflow-hidden rounded-full bg-slate-100">
+                <div
+                  className={`h-full rounded-full ${d.score >= 75 ? 'bg-emerald-600' : d.score >= 55 ? 'bg-blue-600' : 'bg-amber-500'}`}
+                  style={{ width: `${d.score}%` }}
+                />
+              </div>
+            </div>
+          ))}
+        </div>
+      ) : null}
+
       <dl className="mt-4 grid grid-cols-2 gap-x-4 gap-y-1.5 text-xs text-slate-600">
         {[
           ['Arrives', route.arrivesAt],
@@ -105,7 +129,7 @@ export default function RouteCard({
                   <span className="font-medium text-slate-900">{seg.name}</span>
                   <span
                     className={`font-mono-tabular font-bold ${
-                      seg.risk === 'Low' ? 'text-emerald-700' : seg.risk === 'Moderate' ? 'text-amber-700' : 'text-red-700'
+                      seg.risk === 'Low' ? 'text-emerald-700' : seg.risk === 'Moderate' ? 'text-blue-700' : 'text-amber-800'
                     }`}
                   >
                     {seg.score != null ? `${seg.score}/100 · ` : ''}{seg.risk}
@@ -138,7 +162,7 @@ export default function RouteCard({
                 </span>
                 <span
                   className={`font-mono-tabular font-bold shrink-0 ${
-                    f.points < 0 ? 'text-red-700' : f.points > 0 ? 'text-emerald-700' : 'text-slate-500'
+                    f.points < 0 ? 'text-amber-800' : f.points > 0 ? 'text-emerald-700' : 'text-slate-500'
                   }`}
                 >
                   {f.points > 0 ? `+${f.points}` : f.points}

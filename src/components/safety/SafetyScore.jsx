@@ -12,20 +12,21 @@ export default function SafetyScore({ score, size = 'md', showLabel = true }) {
     qualitative: 'Higher Estimated Safety',
   };
 
-  if (numericScore < 65) {
+  // Same cut-offs as the backend: 75 and above is Low risk, 55 and above is Moderate.
+  if (numericScore < 55) {
     tone = {
-      text: 'text-red-700',
-      track: 'bg-red-100',
-      fill: 'bg-red-600',
-      icon: <ShieldAlert className="h-4 w-4 text-red-600 shrink-0" />,
-      qualitative: 'Elevated Risk Estimate',
-    };
-  } else if (numericScore < 82) {
-    tone = {
-      text: 'text-amber-700',
+      text: 'text-amber-800',
       track: 'bg-amber-100',
       fill: 'bg-amber-500',
-      icon: <Shield className="h-4 w-4 text-amber-600 shrink-0" />,
+      icon: <ShieldAlert className="h-4 w-4 text-amber-600 shrink-0" />,
+      qualitative: 'Elevated Risk Estimate',
+    };
+  } else if (numericScore < 75) {
+    tone = {
+      text: 'text-blue-700',
+      track: 'bg-blue-100',
+      fill: 'bg-blue-600',
+      icon: <Shield className="h-4 w-4 text-blue-600 shrink-0" />,
       qualitative: 'Moderate Safety Estimate',
     };
   }
@@ -37,7 +38,7 @@ export default function SafetyScore({ score, size = 'md', showLabel = true }) {
           {tone.icon}
           {showLabel ? (
             <span className="text-xs font-medium text-slate-600">
-              Estimated Safety Score (Demo)
+              Estimated Safety Score
             </span>
           ) : null}
         </div>

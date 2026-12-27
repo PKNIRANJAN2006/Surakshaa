@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import logging
 import threading
+import math
 import time
 from datetime import timedelta
 from dataclasses import dataclass
@@ -54,6 +55,7 @@ class Place:
     label: str
     lat: float
     lon: float
+    matched: bool = False   # True when we found the point from typed text, not from a picked suggestion
 
     def as_dict(self) -> dict:
         return {"label": self.label, "lat": self.lat, "lon": self.lon}
@@ -169,7 +171,8 @@ class MapsClient:
         found = self.search_places(label, size=1, near=near)
         if not found:
             raise MapsError(f"Couldn't find '{label[:60]}'. Try adding the area or city.", 422)
-        return Place(label, found[0].lat, found[0].lon)
+        # Keep the full address we matched, so the traveller can see where the pin really is.
+        return Place(found[0].label, found[0].lat, found[0].lon, matched=True)
 
     # ----------------------------------------------------------------- routes
     def route_options(self, mode: str, start: Place, end: Place) -> list[dict]:
@@ -203,14 +206,21 @@ class MapsClient:
         # Long trips (or quiet areas) often come back with one route. Ask for differently
         # tuned routes so there is still something to compare. A failure here is never fatal.
         if len(routes) < MAX_CANDIDATES:
-            for label, extra in _extra_variants(profile):
-                if len(routes) >= MAX_CANDIDATES:
+            fastest_s = min(r["duration_s"] for r in routes)
+            fastest_m = min(r["distance_m"] for r in routes)
+            asked = 0
+            for label, extra in _extra_variants(profile, start, end):
+                if len(routes) >= MAX_CANDIDATES or asked >= MAX_EXTRA_REQUESTS:
                     break
+                asked += 1
                 try:
                     found = self._directions(profile, {**body, **extra})
                 except (_BadRequest, MapsError):
                     continue
                 for cand in found:
+                    if label.startswith("via") and (cand["duration_s"] > MAX_DETOUR * fastest_s
+                                                    or cand["distance_m"] > MAX_DETOUR * max(fastest_m, 1)):
+                        continue  # a silly detour is not a useful alternative
                     if not any(_same_route(cand, have) for have in routes):
                         cand["variant"] = label
                         routes.append(cand)
@@ -240,16 +250,38 @@ class MapsClient:
         return routes
 
 
-MAX_CANDIDATES = 4
+MAX_CANDIDATES = 6
+MAX_EXTRA_REQUESTS = 5
+MAX_DETOUR = 1.7   # a detour route may not be more than this many times the fastest one
 
 
-def _extra_variants(profile: str) -> list[tuple[str, dict]]:
-    """Other ways to ask for a route between the same two places (at most 3 extra requests)."""
-    variants = [("shortest", {"preference": "shortest"}), ("recommended", {"preference": "recommended"})]
+def _extra_variants(profile: str, start=None, end=None) -> list[tuple[str, dict]]:
+    """Other ways to ask for a route between the same two places.
+
+    Besides differently tuned routes (shortest, recommended, no highways, no tolls) it asks for
+    routes through a point to the left and to the right of the straight line, which finds
+    genuinely different roads, not only small variations of the fastest one.
+    """
+    variants: list[tuple[str, dict]] = [("shortest", {"preference": "shortest"})]
+    if start is not None and end is not None:
+        for label, side in (("via-left", 1), ("via-right", -1)):
+            via = _side_point(start, end, side)
+            variants.append((label, {"coordinates": [[start.lon, start.lat], [via[1], via[0]], [end.lon, end.lat]],
+                                     "radiuses": [-1, 2000, -1]}))
+    variants.append(("recommended", {"preference": "recommended"}))
     if profile == "driving-car":
         variants.append(("no-highways", {"options": {"avoid_features": ["highways"]}}))
         variants.append(("no-tolls", {"options": {"avoid_features": ["tollways"]}}))
-    return variants[:3]
+    return variants
+
+
+def _side_point(start, end, side: int, fraction: float = 0.14) -> tuple[float, float]:
+    """A point beside the middle of the straight line start-end, ``fraction`` of its length away."""
+    mid_lat, mid_lon = (start.lat + end.lat) / 2, (start.lon + end.lon) / 2
+    scale = math.cos(math.radians(mid_lat)) or 1.0
+    dy, dx = end.lat - start.lat, (end.lon - start.lon) * scale     # the line, in equal-scale units
+    # Perpendicular to (dx, dy) is (-dy, dx); convert the sideways step back to degrees.
+    return (mid_lat + side * fraction * dx, mid_lon + side * fraction * (-dy) / scale)
 
 
 def _same_route(a: dict, b: dict) -> bool:
@@ -325,12 +357,6 @@ def is_night(travel_datetime: str | None) -> bool:
     return hour >= 20 or hour < 5
 
 
-def safety_estimate(waytypes: list, total_points: int, night: bool) -> int:
-    main, isolated = way_shares(waytypes, total_points)
-    score = 62 + 25 * main - 22 * isolated - (8 if night else 0)
-    return int(max(25, min(95, round(score))))
-
-
 def risk_level(score: int) -> str:
     return "Low" if score >= 75 else "Moderate" if score >= 55 else "Elevated"
 
@@ -345,36 +371,48 @@ def build_route_response(
     there; ``weather`` is the weather.assess() result per route. Both are optional.
     """
     scored = []
-    from safety_data import build_segments, dark_share, facilities_for, lighting_coverage_pct, score_factors
+    from safety_data import build_segments, dark_share, facilities_for, lighting_coverage_pct
+    from scoring import score_route
 
     for i, opt in enumerate(options):
         ctx = contexts[i] if contexts and i < len(contexts) else None
         profile = dark_profiles[i] if dark_profiles and i < len(dark_profiles) else None
         share = dark_share(profile) if profile else float(night)
         wx = weather[i] if weather and i < len(weather) else None
-        base = safety_estimate(opt["waytypes"], len(opt["points"]), False)
-        factors = score_factors(ctx, share) + (wx["factors"] if wx else [])
+        main, isolated = way_shares(opt["waytypes"], len(opt["points"]))
         unpaved = unpaved_share(opt.get("surface"))
-        if unpaved >= 0.05:
-            factors.append({"label": "Unpaved surface", "points": -min(6, max(1, round(unpaved * 10))),
-                            "detail": f"{round(unpaved * 100)}% of the route is gravel, dirt, sand or grass."})
-        score = int(max(25, min(95, base + sum(f["points"] for f in factors))))
-        segments = build_segments(opt["points"], opt["waytypes"], ctx, share, dark_profile=profile)
-        if wx and wx["factors"]:
-            # Weather hits every stretch the same way, so show it in each segment's score too.
-            wpts = sum(f["points"] for f in wx["factors"])
-            for seg in segments:
-                seg["score"] = int(max(25, min(95, seg["score"] + wpts)))
-                seg["risk"] = risk_level(seg["score"])
-        scored.append({**opt, "unpaved": unpaved, "score": score, "factors": factors, "ctx": ctx, "dark_share": share, "weather": wx,
+        result = score_route(main=main, isolated=isolated, unpaved=unpaved, ctx=ctx, dark=share, wx=wx, mode=mode)
+        if wx and wx.get("available"):
+            wx["summary"]["impactPoints"] = sum(f["points"] for f in result["factors"] if f["label"] in ("Weather", "Shelter from weather"))
+        segments = build_segments(opt["points"], opt["waytypes"], ctx, share, dark_profile=profile, wx=wx, mode=mode)
+        factors = result["factors"]
+        score = result["score"]
+        if len(segments) >= 2:
+            # Blend in the stretch-by-stretch scores. Whole-route averages hide where the weak parts are,
+            # and that is exactly where two routes between the same places differ.
+            total_len = sum(sg["lengthKm"] for sg in segments) or 1.0
+            seg_mean = sum(sg["score"] * sg["lengthKm"] for sg in segments) / total_len
+            seg_view = 0.6 * seg_mean + 0.4 * min(sg["score"] for sg in segments)
+            blended = int(round(max(20, min(97, 0.5 * score + 0.5 * seg_view))))
+            if blended != score:
+                factors = factors + [{
+                    "label": "Stretch-by-stretch check", "points": blended - score,
+                    "detail": f"The individual stretches average {round(seg_mean)} and the weakest scores "
+                              f"{min(sg['score'] for sg in segments)}; half of the final score follows them.",
+                    "dimensionScore": round(seg_view), "weightPct": 50}]
+            score = blended
+        scored.append({**opt, "unpaved": unpaved, "score": score, "factors": factors,
+                       "dimensions": result["dimensions"], "ctx": ctx, "dark_share": share, "weather": wx,
                        "lighting": lighting_coverage_pct(ctx), "segments": segments,
                        "facilities": facilities_for(opt["points"], ctx),
                        "minutes": max(1, round(opt["duration_s"] / 60))})
 
     fastest = min(scored, key=lambda r: r["duration_s"])
-    # Safest = highest score; ties go to the quicker route.
-    safest = max(scored, key=lambda r: (r["score"], -r["duration_s"]))
+    # Ranked by safety. Ties go to the quicker route.
+    ranked = sorted(scored, key=lambda r: (-r["score"], r["duration_s"]))
+    safest = ranked[0]
     same = safest is fastest
+    rank_of = {id(r): n + 1 for n, r in enumerate(ranked)}
 
     def card(route: dict, kind: str, name: str, recommended: bool) -> dict:
         main, isolated = way_shares(route["waytypes"], len(route["points"]))
@@ -389,7 +427,7 @@ def build_route_response(
         if MODE_NOTES.get(mode):
             notes.append(MODE_NOTES[mode])
         advantages = []
-        if kind == "fastest":
+        if route is fastest:
             advantages.append("Shortest estimated travel time")
         if main >= 0.6:
             advantages.append(f"{round(main * 100)}% of the route is on main roads and streets")
@@ -405,12 +443,16 @@ def build_route_response(
         wx = route["weather"]
         if wx and wx["available"] and wx["summary"]["impactPoints"] < 0:
             notes.append(f"Weather: {wx['summary']['label'].lower()} forecast, which lowers this score by "
-                         f"{-wx['summary']['impactPoints']}.")
+                         f"{-wx['summary']['impactPoints']}"
+                         + (" (more because there is little shelter along the way)." if any(
+                             d["key"] == "shelter" and d["score"] < 50 for d in route["dimensions"]) else "."))
         elif wx and not wx["available"] and wx["note"]:
             notes.append(wx["note"])
         if route.get("variant"):
             advantages.append({"shortest": "Shortest distance option", "recommended": "ORS-recommended mix of speed and distance",
-                               "no-highways": "Avoids highways", "no-tolls": "Avoids toll roads"}.get(route["variant"], "Different roads"))
+                               "no-highways": "Avoids highways", "no-tolls": "Avoids toll roads",
+                               "via-left": "Takes a different corridor to the left of the direct line",
+                               "via-right": "Takes a different corridor to the right of the direct line"}.get(route["variant"], "Different roads"))
         return {
             "id": f"route-{kind}-{mode}",
             "name": name,
@@ -426,6 +468,8 @@ def build_route_response(
             "additionalMinutes": max(0, route["minutes"] - fastest["minutes"]),
             "scoreBasis": "map-data" if (route["ctx"] is not None and route["ctx"].available) else "heuristic",
             "safetyFactors": route["factors"],
+            "dimensions": route["dimensions"],
+            "weakestSide": min(route["dimensions"], key=lambda x: x["score"])["label"] if route["dimensions"] else None,
             "segments": route["segments"],
             "safetyFacilities": route["facilities"],
             "lightingCoveragePct": route["lighting"],
@@ -438,31 +482,34 @@ def build_route_response(
             "isolatedPct": round(isolated * 100),
             "scorePointsGained": pos,
             "scorePointsLost": neg,
-            "reportCount": sum(n for _, n in route["ctx"].reports) if route["ctx"] is not None else 0,
+            "reportCount": route["ctx"].report_count if route["ctx"] is not None else 0,
             "worstSegment": {"name": worst_seg["name"], "score": worst_seg["score"]} if worst_seg else None,
             "arrivesAt": arrives,
+            "safetyRank": rank_of[id(route)],
+            "isFastest": route is fastest,
             "unpavedPct": round(route["unpaved"] * 100),
             "mappedPlaces": route["ctx"].mapped_places if route["ctx"] is not None and route["ctx"].available else None,
             "open24Count": route["ctx"].open24 if route["ctx"] is not None and route["ctx"].available else None,
             "differsFromFastestPct": 0 if route is fastest else round(share_off_route(route["points"], fastest["points"]) * 100),
         }
 
-    # A third, "balanced" option when the service found another distinct route: the one whose
-    # safety score is best after a small penalty for every extra minute over the fastest.
-    others = sorted((r for r in scored if r is not fastest and r is not safest),
-                    key=lambda r: r["score"] - 0.5 * (r["minutes"] - fastest["minutes"]), reverse=True)
+    # Cards are listed safest first. The fastest route is always shown so the time cost is clear.
+    # "Balanced" is the best remaining option once a small penalty is taken off for every extra minute.
+    rest = [r for r in ranked if r is not safest and r is not fastest]
+    balanced = max(rest, key=lambda r: r["score"] - 0.5 * (r["minutes"] - fastest["minutes"])) if rest else None
 
-    cards = []
-    if same:
-        cards.append(card(fastest, "fastest", "Fastest Route", True))
-    else:
+    cards = [card(safest, "safest", "Safest Route" if same else "Safety Prioritized Route", True)]
+    if not same:
         cards.append(card(fastest, "fastest", "Fastest Route", False))
-        cards.append(card(safest, "safest", "Safety Prioritized Route", True))
-    for n, route in enumerate(others):
-        if n == 0:
+    alt = 0
+    for route in rest:
+        if route is balanced:
             cards.append(card(route, "balanced", "Balanced Route", False))
         else:
-            cards.append(card(route, f"alt{n}", f"Alternative Route {n}", False))
+            alt += 1
+            cards.append(card(route, f"alt{alt}", f"Alternative Route {alt}", False))
+    # Safest first, then everything else by safety score.
+    cards.sort(key=lambda c: c["safetyRank"])
     return cards
 
 

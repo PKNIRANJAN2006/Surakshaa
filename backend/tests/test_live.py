@@ -8,6 +8,7 @@ import pytest
 import alerts
 import geo
 import maps
+from scoring import score_route
 import sms
 from conftest import auth
 from database import get_connection
@@ -453,9 +454,9 @@ class TestMaps:
         assert client.get("/api/places/search?q=abc").status_code == 401
 
     def test_safety_heuristic_bounds_and_night(self):
-        day = maps.safety_estimate([[0, 10, 3]], 10, False)
-        night = maps.safety_estimate([[0, 10, 3]], 10, True)
-        assert night < day and 25 <= night <= 95 and 25 <= day <= 95
+        day = score_route(main=1.0, isolated=0.0, dark=0.0)["score"]
+        night = score_route(main=1.0, isolated=0.0, dark=1.0)["score"]
+        assert night < day and 20 <= night <= 97 and 20 <= day <= 97
 
 
 # ------------------------------------------------------------------ twilio provider
@@ -507,8 +508,13 @@ def ctx_for(elements):
     return c.route_context(ROUTE)
 
 
-def total(ctx, dark=True):
-    return sum(f["points"] for f in safety_data.score_factors(ctx, dark))
+def total(ctx, dark=True, **kw):
+    """The 0-100 safety score for a route with ordinary roads, in this map-data context."""
+    return score_route(main=0.7, isolated=0.1, ctx=ctx, dark=float(dark), **kw)["score"]
+
+
+def dims(ctx, dark=True, **kw):
+    return {d["key"]: d for d in score_route(main=0.7, isolated=0.1, ctx=ctx, dark=float(dark), **kw)["dimensions"]}
 
 
 class TestSafetyData:
@@ -533,23 +539,22 @@ class TestSafetyData:
             {"type": "way", "id": 902, "tags": {"landuse": "construction"}},
         ])
         assert total(risky) < total(calm)
-        labels = [f["label"] for f in safety_data.score_factors(risky, True)]
-        assert "Abandoned or construction land" in labels and "Bars or alcohol outlets" in labels
+        detail = dims(risky)["surroundings"]["detail"]
+        assert "abandoned or construction" in detail and "bar or alcohol" in detail
 
     def test_police_nearby_adds_points(self):
         assert total(ctx_for([{"type": "node", "id": 5, "tags": {"amenity": "police"}}])) > total(ctx_for([]))
 
     def test_missing_map_data_is_not_punished(self):
-        empty = ctx_for([])
-        labels = {f["label"]: f["points"] for f in safety_data.score_factors(empty, True)}
-        assert labels["Lighting unknown"] == 0
-        assert total(empty) == -8  # only the after-dark penalty
+        # Without map data only road type and daylight are rated; nothing is guessed about the rest.
+        result = score_route(main=0.7, isolated=0.1, ctx=None, dark=1.0)
+        assert {d["key"] for d in result["dimensions"]} == {"roads", "lighting"}
 
     def test_overpass_failure_falls_back_with_note(self):
         c = safety_data.SafetyDataClient(transport=httpx.MockTransport(overpass_handler([], status=504)))
         ctx = c.route_context(ROUTE)
         assert not ctx.available and any("could not be loaded" in n for n in ctx.notes)
-        assert total(ctx, dark=False) == 0
+        assert total(ctx, dark=False) == score_route(main=0.7, isolated=0.1, ctx=None, dark=0.0)["score"]
 
     def test_user_reports_near_route_reduce_points(self, client, user_token):
         setup_contacts(client, user_token)
@@ -557,7 +562,8 @@ class TestSafetyData:
         client.post(f"/api/journeys/{j['id']}/report", headers=auth(user_token),
                     json={"category": "Broken Streetlight", "note": "dark", "coords": [12.9705, 77.5905]})
         ctx = ctx_for([])
-        assert ctx.reports and total(ctx) < -8
+        assert ctx.reports
+        assert total(ctx) < total(dataclasses.replace(ctx, reports=[]))
 
     def test_api_route_carries_factors_and_real_lighting(self, client, user_token, setting):
         setting("safety_data_enabled", True)
@@ -569,7 +575,8 @@ class TestSafetyData:
                               "travelDateTime": "2026-12-13T21:30"}).json()
         route = d["routes"][0]
         assert route["scoreBasis"] == "map-data" and route["lightingCoveragePct"] == 100
-        assert any(f["label"] == "After dark" for f in route["safetyFactors"])
+        assert any(f["label"] == "Daylight and lighting" for f in route["safetyFactors"])
+        assert {d["key"] for d in route["dimensions"]} >= {"roads", "lighting", "people", "signal"}
 
 
 class TestSilentWatchdog:
@@ -636,7 +643,7 @@ class TestSegmentsAndFacilities:
         assert 3 <= len(segs) <= 8
         assert abs(sum(s["lengthKm"] for s in segs) - 3.0) < 0.5
         assert segs[0]["score"] > segs[-1]["score"]
-        assert any("Abandoned" in n for n in segs[-1]["notes"])
+        assert any("abandoned" in n for n in segs[-1]["notes"])
         assert all(len(s["path"]) >= 2 and s["risk"] in {"Low", "Moderate", "Elevated"} for s in segs)
 
     def test_segments_without_map_data_are_unknown_not_bad(self):
@@ -656,6 +663,7 @@ class TestSegmentsAndFacilities:
 
 # ------------------------------------------------------------------ many options, darkness, weather
 import weather as weather_mod  # noqa: E402
+import dataclasses  # noqa: E402
 from datetime import datetime, timezone  # noqa: E402
 
 
@@ -694,7 +702,7 @@ class TestManyOptions:
         assert len({rt["id"] for rt in routes}) == 4
         assert sum(rt["isRecommended"] for rt in routes) == 1
         assert {"fastest", "safest", "balanced"} <= {rt["type"] for rt in routes}
-        assert len(seen) <= 5  # one alternatives try, one plain route, at most 3 extra styles
+        assert len(seen) <= 2 + maps.MAX_EXTRA_REQUESTS  # alternatives try, plain route, then the extra styles
 
     def test_duplicate_routes_are_dropped(self, client, user_token):
         handler, _ = variant_transport({})  # every style returns the same roads
@@ -712,7 +720,7 @@ class TestManyOptions:
         for key in ("darkSharePct", "mainRoadPct", "isolatedPct", "scorePointsGained", "scorePointsLost",
                     "reportCount", "worstSegment", "arrivesAt", "weather"):
             assert key in card
-        assert card["darkSharePct"] == 100 and card["arrivesAt"] == "22:10"
+        assert card["darkSharePct"] == 100 and re.fullmatch(r"\d\d:\d\d", card["arrivesAt"]) and card["safetyRank"] == 1
 
 
 class TestDarknessAlongTheTrip:
@@ -781,17 +789,26 @@ class TestWeather:
 
     def test_clear_weather_changes_nothing(self):
         r = weather_mod.assess(self.samples(), "walking")
-        assert r["available"] and r["factors"] == [] and r["summary"]["impactPoints"] == 0
+        assert r["available"] and r["reasons"] == [] and r["penalty"] == 0 and r["severity"] == 0
 
     def test_heavy_rain_hurts_walkers_more_than_cab_riders(self):
-        walk = weather_mod.assess(self.samples(code=65, rain=9.0), "walking")["summary"]["impactPoints"]
-        cab = weather_mod.assess(self.samples(code=65, rain=9.0), "cab")["summary"]["impactPoints"]
-        assert walk < cab < 0
+        walk = weather_mod.assess(self.samples(code=65, rain=9.0), "walking")["penalty"]
+        cab = weather_mod.assess(self.samples(code=65, rain=9.0), "cab")["penalty"]
+        assert walk > cab > 0
 
-    def test_storm_fog_and_wind_are_listed_and_capped(self):
+    def test_storm_fog_and_wind_are_listed(self):
         r = weather_mod.assess(self.samples(code=95, rain=12, vis=300, gust=80), "scooter")
-        assert {f["label"] for f in r["factors"]} >= {"Thunderstorm", "Fog or low visibility", "Strong wind gusts"}
-        assert r["summary"]["impactPoints"] >= -weather_mod.MAX_WEATHER_PENALTY
+        text = " ".join(r["reasons"])
+        assert "thunderstorm" in text and "Fog" in text and "gusts" in text and r["penalty"] <= 70
+
+    def test_rain_with_no_shelter_scores_lower_than_rain_with_shelter(self):
+        wx = weather_mod.assess(self.samples(code=65, rain=9.0), "walking")
+        bare = ctx_for(lamps(10))
+        sheltered = ctx_for(lamps(10) + [node(i, highway="bus_stop") for i in range(12)]
+                            + [node(20 + i, shop="convenience") for i in range(8)])
+        assert dims(sheltered, wx=wx)["shelter"]["score"] > dims(bare, wx=wx)["shelter"]["score"]
+        assert total(sheltered, wx=wx) > total(bare, wx=wx)
+        assert "shelter" not in dims(bare)          # dry weather: shelter is not part of the score
 
     def test_unavailable_forecast_is_not_an_error(self):
         c = weather_mod.WeatherClient(transport=httpx.MockTransport(lambda req: httpx.Response(500)))
@@ -809,7 +826,7 @@ class TestWeather:
         dry = maps.build_route_response(opt, "walking", "Walking", False)[0]
         wet = maps.build_route_response(opt, "walking", "Walking", False, weather=[wx])[0]
         assert wet["estimatedSafetyScore"] < dry["estimatedSafetyScore"]
-        assert wet["weather"]["label"] == "Heavy rain"
+        assert wet["weather"]["label"] == "Heavy rain" and wet["weather"]["impactPoints"] < 0
 
 
 # ------------------------------------------------------------------ places around the route
@@ -822,19 +839,33 @@ class TestSurroundings:
         busy = ctx_for(lamps(12) + [node(i, shop="convenience") for i in range(6)]
                        + [node(10 + i, amenity="cafe") for i in range(4)])
         bare = ctx_for(lamps(12))
-        assert total(busy, dark=True) > total(bare, dark=True)
-        assert "People around" in [f["label"] for f in safety_data.score_factors(busy, True)]
+        assert total(busy) > total(bare)
+        assert dims(busy)["people"]["score"] > dims(bare)["people"]["score"]
 
-    def test_open_24_7_places_and_cameras_add_points(self):
+    def test_open_24_7_places_and_cameras_are_counted(self):
         ctx = ctx_for(lamps(12) + [node(1, amenity="pharmacy", opening_hours="24/7"),
                                    node(2, man_made="surveillance")])
-        labels = {f["label"]: f["points"] for f in safety_data.score_factors(ctx, True)}
-        assert labels["Open 24/7 places"] > 0 and labels["Cameras mapped"] > 0
+        detail = dims(ctx)["people"]["detail"]
+        assert "24/7" in detail and "camera" in detail
 
     def test_farmland_lowers_and_housing_raises(self):
         homes = ctx_for(lamps(12) + [node(i, landuse="residential") for i in range(4)])
         fields = ctx_for(lamps(12) + [node(i, landuse="farmland") for i in range(4)])
-        assert total(homes, dark=True) > total(fields, dark=True)
+        assert dims(homes)["surroundings"]["score"] > dims(fields)["surroundings"]["score"]
+        assert total(homes) > total(fields)
+
+    def test_sparse_area_has_weaker_signal_estimate(self):
+        town = ctx_for(lamps(30) + [node(i, shop="convenience") for i in range(10)])
+        empty = ctx_for([])
+        assert dims(town)["signal"]["score"] > dims(empty)["signal"]["score"]
+        assert "not from a coverage map" in dims(empty)["signal"]["detail"]
+
+    def test_one_very_weak_side_pulls_the_score_down(self):
+        ctx = ctx_for(lamps(20) + ways(4, 4))
+        day = score_route(main=0.5, isolated=0.2, ctx=ctx, dark=0.0)
+        night = score_route(main=0.5, isolated=0.2, ctx=ctx, dark=1.0)
+        assert night["score"] < day["score"]
+        assert any(f["label"].startswith("Weakest link") for f in night["factors"] + day["factors"])
 
     def test_facilities_mark_24_7_only_when_tagged(self):
         ctx = ctx_for([node(1, amenity="fuel", name="Night Pump", opening_hours="24/7"),
@@ -872,3 +903,66 @@ class TestSurfaceAndDifference:
                              json={"source": "Indiranagar", "destination": "Koramangala", "mode": "cab"}).json()["routes"]
         by_type = {r["type"]: r["differsFromFastestPct"] for r in routes}
         assert by_type["fastest"] == 0 and max(by_type.values()) > 50
+
+
+class TestRankingAndCandidates:
+    def test_cards_are_listed_safest_first_with_ranks(self, client, user_token):
+        handler, _ = variant_transport({"shortest": 0.02, "recommended": 0.04})
+        maps.set_client(maps.MapsClient(transport=httpx.MockTransport(handler)))
+        routes = client.post("/api/routes/search", headers=auth(user_token),
+                             json={"source": "Indiranagar", "destination": "Koramangala", "mode": "cab"}).json()["routes"]
+        assert [r["safetyRank"] for r in routes] == sorted(r["safetyRank"] for r in routes)
+        assert routes[0]["type"] == "safest" and routes[0]["isRecommended"]
+        scores = [r["estimatedSafetyScore"] for r in routes]
+        assert scores == sorted(scores, reverse=True)
+        assert sum(r["isFastest"] for r in routes) == 1
+
+    def test_side_routes_are_requested_through_a_point_beside_the_line(self):
+        a, b = maps.Place("A", 12.90, 77.50), maps.Place("B", 12.90, 77.70)
+        left, right = maps._side_point(a, b, 1), maps._side_point(a, b, -1)
+        assert left[0] > 12.90 > right[0] and abs(left[0] - 12.90) > 0.01
+        assert abs(left[1] - 77.60) < 0.01  # beside the middle of the line, not towards either end
+
+    def test_detours_through_a_side_point_are_asked_for(self, client, user_token):
+        handler, seen = variant_transport({})
+        maps.set_client(maps.MapsClient(transport=httpx.MockTransport(handler)))
+        client.post("/api/routes/search", headers=auth(user_token),
+                    json={"source": "Indiranagar", "destination": "Koramangala", "mode": "cab"})
+        assert any(len(b["coordinates"]) == 3 for b in seen)
+
+
+class TestScoresSpreadOut:
+    def _score(self, elements, way):
+        opt = {"points": TestSegmentsAndFacilities.LONG, "distance_m": 3000, "duration_s": 900,
+               "waytypes": [way], "surface": []}
+        ctx = safety_data.SafetyDataClient(
+            transport=httpx.MockTransport(overpass_handler(elements))).route_context(TestSegmentsAndFacilities.LONG)
+        return maps.build_route_response([opt], "walking", "Walking", True, [ctx])[0]["estimatedSafetyScore"]
+
+    def test_routes_with_very_different_surroundings_are_clearly_apart(self):
+        good = self._score(lamps(40) + [node(i, shop="convenience") for i in range(12)], [0, 39, 3])
+        middle = self._score(lamps(10) + [node(i, shop="convenience") for i in range(3)], [0, 39, 3])
+        track = self._score([], [0, 39, 4])
+        assert good - middle >= 8 and middle - track >= 8
+
+    def test_a_route_with_one_bad_stretch_loses_to_an_even_one(self):
+        els = lamps(12)                      # lamps along the first third only
+        even = self._score(lamps(40), [0, 39, 3])
+        lopsided = self._score(els, [0, 39, 3])
+        assert even > lopsided
+
+
+class TestPinsShowWhereTheyAre:
+    def test_typed_places_report_the_address_they_were_matched_to(self, client, user_token):
+        maps.set_client(maps.MapsClient(transport=httpx.MockTransport(ors_transport([]))))
+        d = client.post("/api/routes/search", headers=auth(user_token),
+                        json={"source": "Indiranagar", "destination": "Koramangala", "mode": "walking"}).json()
+        assert d["source"]["matched"] is True and d["destination"]["matched"] is True
+        assert d["source"]["area"] and d["source"]["label"] == "Indiranagar"
+
+    def test_picked_places_are_not_flagged(self, client, user_token):
+        maps.set_client(maps.MapsClient(transport=httpx.MockTransport(ors_transport([]))))
+        d = client.post("/api/routes/search", headers=auth(user_token),
+                        json={"source": "Indiranagar", "destination": "Koramangala", "mode": "walking",
+                              "sourceCoords": [12.97, 77.59], "destinationCoords": [12.93, 77.62]}).json()
+        assert d["source"]["matched"] is False and d["destination"]["matched"] is False

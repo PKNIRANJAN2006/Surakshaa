@@ -2,9 +2,27 @@ import React from 'react';
 import { formatDistance, formatDuration } from '../../utils/formatters.js';
 
 // Each row: how to read the value, and whether a higher or lower number is better.
+const DIMENSIONS = [
+  ['roads', 'Road type'],
+  ['lighting', 'Daylight and lighting'],
+  ['weather', 'Weather'],
+  ['people', 'People and help nearby'],
+  ['shelter', 'Shelter from weather'],
+  ['surroundings', 'Surroundings'],
+  ['signal', 'Mobile signal (estimate)'],
+].map(([key, label]) => ({
+  label: `${label} (0 to 100)`,
+  get: (r) => r.dimensions?.find((d) => d.key === key)?.score ?? null,
+  best: 'max',
+  show: (v) => v,
+}));
+
 const ROWS = [
   { label: 'Safety score (out of 100)', get: (r) => r.estimatedSafetyScore, best: 'max', show: (v) => v },
+  { label: 'Safety rank', get: (r) => r.safetyRank, best: 'min', show: (v) => `#${v}` },
   { label: 'Risk level', get: (r) => r.riskLevel, show: (v) => v },
+  { label: 'Weakest side', get: (r) => r.weakestSide, show: (v) => v },
+  ...DIMENSIONS,
   { label: 'Travel time', get: (r) => r.durationMin, best: 'min', show: formatDuration },
   { label: 'Distance', get: (r) => r.distanceKm, best: 'min', show: formatDistance },
   { label: 'Arrives at', get: (r) => r.arrivesAt, show: (v) => v },

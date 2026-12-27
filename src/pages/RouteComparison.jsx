@@ -21,7 +21,7 @@ export default function RouteComparison() {
 
   const routes = searchResult?.routes || [];
   const safestRoute = routes.find((r) => r.type === 'safest') || routes[0];
-  const fastestRoute = routes.find((r) => r.type === 'fastest') || routes[routes.length - 1];
+  const fastestRoute = routes.find((r) => r.isFastest) || routes.find((r) => r.type === 'fastest') || routes[routes.length - 1];
   const activeRoute = routes.find((r) => r.id === selectedRouteId) || safestRoute;
 
   const handleSelectAndMonitor = async (route) => {
@@ -62,6 +62,19 @@ export default function RouteComparison() {
             </p>
           </div>
         </div>
+
+        {searchResult?.source?.matched || searchResult?.destination?.matched ? (
+          <p className="rounded-lg border border-amber-200 bg-amber-50 px-4 py-3 text-xs text-amber-900">
+            <span className="font-semibold">Check the pins.</span> You typed{' '}
+            {[searchResult.source?.matched ? 'the start' : null, searchResult.destination?.matched ? 'the destination' : null]
+              .filter(Boolean)
+              .join(' and ')}{' '}
+            without picking a suggestion, so we used the best match:{' '}
+            {searchResult.source?.matched ? <>start = <b>{searchResult.source.area}</b>. </> : null}
+            {searchResult.destination?.matched ? <>destination = <b>{searchResult.destination.area}</b>. </> : null}
+            If that is not the place you meant, go back and pick the exact place from the list.
+          </p>
+        ) : null}
 
         {/* Why Safer Route Is Recommended */}
         {safestRoute && fastestRoute ? (

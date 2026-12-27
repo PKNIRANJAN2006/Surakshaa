@@ -159,6 +159,7 @@ export default function JourneyForm({
           <PlaceInput
             id="sr-source"
             near={destinationCoords || homeCoords}
+            picked={Boolean(sourceCoords)}
             listId="bengaluru-locations-list"
             value={source}
             onChange={(text, coords) => {
@@ -186,6 +187,7 @@ export default function JourneyForm({
           <PlaceInput
             id="sr-destination"
             near={sourceCoords || homeCoords}
+            picked={Boolean(destinationCoords)}
             listId="bengaluru-locations-list"
             value={destination}
             onChange={(text, coords) => {

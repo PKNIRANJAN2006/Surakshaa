@@ -578,8 +578,8 @@ def search_routes(request: RouteRequest, current_user: dict = Depends(get_curren
     routes = maps.build_route_response(options, mode, MODE_LABELS[mode], night, contexts,
                                        dark_profiles=profiles, weather=weathers, depart_utc=depart)
     return {
-        "source": {"label": request.source, "area": start.label, "coords": [start.lat, start.lon]},
-        "destination": {"label": request.destination, "area": end.label, "coords": [end.lat, end.lon]},
+        "source": {"label": request.source, "area": start.label, "coords": [start.lat, start.lon], "matched": start.matched},
+        "destination": {"label": request.destination, "area": end.label, "coords": [end.lat, end.lon], "matched": end.matched},
         "transport": mode,
         "mode": mode,
         "modeLabel": MODE_LABELS[mode],

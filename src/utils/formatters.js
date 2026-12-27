@@ -59,18 +59,18 @@ export function getRiskAppearance(riskLevel) {
     return {
       label: 'Moderate Estimated Risk',
       shortLabel: 'Moderate Risk',
-      textClass: 'text-amber-700',
-      bgClass: 'bg-amber-50',
-      borderClass: 'border-amber-200',
-      barClass: 'bg-amber-500',
+      textClass: 'text-blue-700',
+      bgClass: 'bg-blue-50',
+      borderClass: 'border-blue-200',
+      barClass: 'bg-blue-600',
     };
   }
   return {
     label: 'Elevated Estimated Risk',
     shortLabel: 'Elevated Risk',
-    textClass: 'text-red-700',
-    bgClass: 'bg-red-50',
-    borderClass: 'border-red-200',
-    barClass: 'bg-red-600',
+    textClass: 'text-amber-800',
+    bgClass: 'bg-amber-50',
+    borderClass: 'border-amber-200',
+    barClass: 'bg-amber-500',
   };
 }

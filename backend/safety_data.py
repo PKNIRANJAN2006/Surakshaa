@@ -138,6 +138,10 @@ class RouteContext:
         return self.lamps / self.length_km if self.length_km > 0.2 else None
 
     @property
+    def report_count(self) -> int:
+        return sum(n for _, n in self.reports)
+
+    @property
     def activity_per_km(self) -> float | None:
         """Places people go to (shops, food, stops, stations, petrol) per km of route."""
         if self.length_km <= 0.2:
@@ -390,77 +394,6 @@ class SafetyDataClient:
 # ---------------------------------------------------------------------------
 # Scoring: every point added or removed is listed so the user can see why
 # ---------------------------------------------------------------------------
-def score_factors(ctx: RouteContext | None, dark: bool | float) -> list[dict]:
-    """Return [{label, points, detail}] adjustments on top of the road-type score.
-
-    ``dark`` is the share (0 to 1) of the trip that happens after dark; True and False still work.
-    Penalties for darkness grow with that share, so a trip that ends before sunset is not
-    punished like one made fully at night.
-    """
-    d = max(0.0, min(1.0, float(dark)))
-    night = d >= 0.5
-    factors: list[dict] = []
-    if d >= 0.05:
-        detail = "The sun is down at this time and place." if d >= 0.95 else \
-            f"About {round(d * 100)}% of this trip happens after dark, at the time you would be there."
-        factors.append({"label": "After dark", "points": -round(8 * d), "detail": detail})
-    if ctx is None:
-        return factors
-
-    if ctx.available:
-        share, density = ctx.lit_share, ctx.lamps_per_km
-        if share is not None:
-            pts = round((share - 0.5) * (6 + 18 * d))
-            factors.append({"label": "Street lighting", "points": pts,
-                            "detail": f"{round(share * 100)}% of mapped road sections are tagged as lit."})
-        if density is not None and (night or density < 3):
-            pts = 5 if density >= 15 else 2 if density >= 6 else (-4 if night and ctx.has_lighting_data else 0)
-            if pts:
-                factors.append({"label": "Street lamps", "points": pts, "detail": f"About {density:.0f} mapped lamps per km."})
-        if not ctx.has_lighting_data:
-            factors.append({"label": "Lighting unknown", "points": 0,
-                            "detail": "No lighting data is mapped here. That is not the same as unlit."})
-        if ctx.help_points:
-            factors.append({"label": "Help nearby", "points": min(6, 3 + ctx.police * 2),
-                            "detail": f"{ctx.help_points} police station, hospital or pharmacy within 150 m of the route."})
-        if ctx.shops and night:
-            factors.append({"label": "Shops on the way", "points": 2, "detail": "Shops may still be open. Not checked."})
-        if ctx.nightlife:
-            factors.append({"label": "Bars or alcohol outlets", "points": -round(1 + 3 * d),
-                            "detail": f"{ctx.nightlife} within 100 m. Can mean more late-night crowding."})
-        act = ctx.activity_per_km
-        if act is not None and act >= 0.5:
-            pts = round(min(6, act * 1.5) * (0.6 + 0.4 * d))
-            if pts:
-                factors.append({"label": "People around", "points": pts,
-                                "detail": f"About {act:.1f} shops, food places, stations or stops per km: more chance of people nearby."})
-        elif act is not None and act < 0.3 and night and ctx.mapped_places >= 10 and ctx.length_km >= 1:
-            factors.append({"label": "Very quiet stretch", "points": -3,
-                            "detail": "Few places that draw people are mapped along this route, and it is dark."})
-        if ctx.open24:
-            factors.append({"label": "Open 24/7 places", "points": min(4, 2 * ctx.open24),
-                            "detail": f"{ctx.open24} place(s) tagged as open 24 hours next to the route."})
-        if ctx.cameras:
-            factors.append({"label": "Cameras mapped", "points": min(3, ctx.cameras),
-                            "detail": f"{ctx.cameras} surveillance camera(s) mapped near the route."})
-        land = ctx.active_land + ctx.quiet_land
-        if land >= 3:
-            share_active = ctx.active_land / land
-            factors.append({"label": "Surroundings", "points": round((share_active - 0.5) * (4 + 8 * d)),
-                            "detail": f"{round(share_active * 100)}% of mapped land next to the route is homes, offices or shops "
-                                      "(the rest is farmland, forest, industry or similar)."})
-        if ctx.derelict:
-            factors.append({"label": "Abandoned or construction land", "points": -min(8, 4 * ctx.derelict),
-                            "detail": f"{ctx.derelict} such place(s) next to the route."})
-
-    if ctx.reports:
-        total = sum(REPORT_WEIGHT.get(cat, 2) * n for cat, n in ctx.reports)
-        n_reports = sum(n for _, n in ctx.reports)
-        factors.append({"label": "Reports from users", "points": -min(12, total),
-                        "detail": f"{n_reports} issue report(s) near this route in the last {REPORT_LOOKBACK_DAYS} days."})
-    return factors
-
-
 def lighting_coverage_pct(ctx: RouteContext | None) -> int | None:
     if ctx and ctx.available and ctx.lit_share is not None:
         return round(ctx.lit_share * 100)
@@ -566,9 +499,11 @@ def _lighting_label(ctx: RouteContext) -> str:
 
 
 def build_segments(points: list[list[float]], waytypes: list, ctx: RouteContext | None,
-                   dark: bool | float, max_segments: int = 8, dark_profile: list[bool] | None = None) -> list[dict]:
+                   dark: bool | float, max_segments: int = 8, dark_profile: list[bool] | None = None,
+                   wx: dict | None = None, mode: str = "walking") -> list[dict]:
     """Cut the route into pieces and score each one with the same rules as the whole route."""
     import maps
+    from scoring import score_route
 
     if len(points) < 2:
         return []
@@ -623,22 +558,23 @@ def build_segments(points: list[list[float]], waytypes: list, ctx: RouteContext 
                 isolated += overlap
         main_share = main / covered if covered else 0.0
         isolated_share = isolated / covered if covered else 0.0
-        base = 62 + 25 * main_share - 22 * isolated_share
 
         seg_ctx = None
         if ctx is not None:
             seg_ctx = RouteContext(available=ctx.available, length_km=length_m / 1000)
             _classify(assigned[i], seg_ctx)
             seg_ctx.reports = _count_reports(reports_by[i])
+            if ctx.sampled_km and not assigned[i]:
+                seg_ctx = None  # long trip: this stretch was not one of the sampled windows
         seg_dark = dark
         if dark_profile:
             mid = (cum[a] + cum[b]) / 2 / total_m
             seg_dark = dark_profile[min(len(dark_profile) - 1, int(mid * len(dark_profile)))]
-        factors = score_factors(seg_ctx, seg_dark)
-        score = int(max(25, min(95, round(base + sum(f["points"] for f in factors)))))
-        worst = [f for f in factors if f["points"] < 0 and f["label"] != "After dark"]
-        worst.sort(key=lambda f: f["points"])
-        notes = [f["label"] + ": " + f["detail"] for f in worst[:2]]
+        result = score_route(main=main_share, isolated=isolated_share, ctx=seg_ctx, dark=float(seg_dark), wx=wx,
+                             mode=mode, length_km=length_m / 1000)
+        score = result["score"]
+        weak = sorted((x for x in result["dimensions"] if x["score"] < 60), key=lambda x: x["score"])
+        notes = [x["label"] + ": " + x["detail"] for x in weak[:4]]
         if isolated_share >= 0.4:
             notes.append("Mostly paths or tracks, which can be quiet.")
         segments.append({

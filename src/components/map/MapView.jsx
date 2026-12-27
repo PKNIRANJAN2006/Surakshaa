@@ -40,7 +40,7 @@ const DEVIATION_GPS_ICON = createDivIcon(
 function getFacilityIcon(type, open24 = false) {
   const palette = {
     police: { bg: '#0b172a', label: 'P' },
-    hospital: { bg: '#dc2626', label: '+' },
+    hospital: { bg: '#0e7490', label: '+' },
     transit: { bg: '#2563eb', label: 'M' },
     kiosk: { bg: '#059669', label: 'S' },
   };
@@ -102,14 +102,15 @@ function CustomZoomControls({ onRecenter }) {
   );
 }
 
-const SEGMENT_COLORS = { Low: '#059669', Moderate: '#d97706', Elevated: '#dc2626' };
+// Green is good, blue is moderate, amber means take extra care. No red on the safety colours.
+const SEGMENT_COLORS = { Low: '#059669', Moderate: '#2563eb', Elevated: '#d97706' };
 
 const ROUTE_COLORS = {
   safest: '#059669',
-  balanced: '#475569',
-  fastest: '#2563eb',
-  alt1: '#d97706',
-  alt2: '#9333ea',
+  balanced: '#0891b2',
+  fastest: '#64748b',
+  alt1: '#7c3aed',
+  alt2: '#0d9488',
 };
 
 export default function MapView({
@@ -329,7 +330,7 @@ export default function MapView({
             onClick={() => toggleLayer('hospital')}
             className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium shadow-sm transition-colors ${
               visibleLayers.hospital
-                ? 'border-red-600 bg-red-600 text-white'
+                ? 'border-cyan-700 bg-cyan-700 text-white'
                 : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
             }`}
           >
@@ -384,13 +385,23 @@ export default function MapView({
               Safety-Prioritized
             </span>
             <span className="inline-flex items-center gap-1.5 font-medium">
-              <span className="h-1.5 w-4 rounded-full bg-slate-600" />
+              <span className="h-1.5 w-4 rounded-full bg-cyan-600" />
               Balanced
             </span>
             <span className="inline-flex items-center gap-1.5 font-medium">
-              <span className="h-0.5 w-4 border-t-2 border-dashed border-blue-600" />
-              Fastest Shortcut
+              <span className="h-0.5 w-4 border-t-2 border-dashed border-slate-500" />
+              Fastest
             </span>
+            <span className="inline-flex items-center gap-1.5 font-medium">
+              <span className="h-1.5 w-4 rounded-full bg-violet-600" />
+              Other options
+            </span>
+          </div>
+          <div className="mt-1.5 flex flex-wrap items-center gap-x-4 gap-y-1 border-t border-slate-200 pt-1.5 text-xs text-slate-700">
+            <span className="font-semibold">Selected route, by stretch:</span>
+            <span className="inline-flex items-center gap-1.5"><span className="h-1.5 w-4 rounded-full bg-emerald-600" />Good</span>
+            <span className="inline-flex items-center gap-1.5"><span className="h-1.5 w-4 rounded-full bg-blue-600" />Moderate</span>
+            <span className="inline-flex items-center gap-1.5"><span className="h-1.5 w-4 rounded-full bg-amber-500" />Take care</span>
           </div>
         </div>
       ) : null}
