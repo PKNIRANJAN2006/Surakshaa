@@ -93,6 +93,9 @@ export default function LiveJourney() {
   // Real mode: a backend journey on a real (not sample) route. Otherwise this page is the demo simulation.
   const useRealGps = !isDemoMode && !searchResult?.isDemo && Boolean(activeJourney?.id);
   const journeyOpen = useRealGps && activeJourney?.status === 'In Progress';
+  // The moving "demo" journey runs only in demo mode. With a real backend and no open journey,
+  // nothing should move: the page shows that no journey is in progress instead.
+  const useSim = !useRealGps && (isDemoMode || Boolean(searchResult?.isDemo));
   const [consented, setConsented] = useState(false);
   const [consentDismissed, setConsentDismissed] = useState(false);
   const tracking = journeyOpen && consented;
@@ -151,7 +154,7 @@ export default function LiveJourney() {
     return () => navigator.geolocation.clearWatch(watchId);
   }, [tracking, activeJourney?.id, showToast]);
   useEffect(() => {
-    if (useRealGps || !isPlaying || progress >= 1) return undefined;
+    if (!useSim || !isPlaying || progress >= 1) return undefined;
     const interval = setInterval(() => {
       setProgress((prev) => {
         const next = Math.min(1, prev + 0.015 * speedMultiplier);
@@ -162,7 +165,7 @@ export default function LiveJourney() {
       });
     }, 900);
     return () => clearInterval(interval);
-  }, [isPlaying, speedMultiplier, progress, useRealGps]);
+  }, [isPlaying, speedMultiplier, progress, useSim]);
 
   const destCoords = searchResult?.destination?.coords;
   const realRemainingKm =
@@ -431,11 +434,45 @@ const handleCompleteJourneyDemo = async () => {
   }
 };
 useEffect(() => {
-  if (!useRealGps && progress >= 1 && !completionStarted.current) {
+  if (useSim && progress >= 1 && !completionStarted.current) {
     completionStarted.current = true;
     handleCompleteJourneyDemo();
   }
 }, [progress]);
+
+  if (!useSim && !journeyOpen) {
+    const ended = useRealGps && activeJourney?.status && activeJourney.status !== 'In Progress';
+    return (
+      <MainLayout>
+        <div className="mx-auto max-w-xl space-y-4 rounded-xl border border-slate-200 bg-white p-6 text-center">
+          <h1 className="font-display text-xl font-bold text-slate-900">
+            {ended ? 'This journey has ended' : 'No journey in progress'}
+          </h1>
+          <p className="text-sm text-slate-600">
+            {ended
+              ? `Its status is "${activeJourney.status}". You can find it in your Journey History.`
+              : 'Live tracking starts only after you pick a route and choose "Select & Monitor Journey". Nothing is being tracked or shared right now.'}
+          </p>
+          <div className="flex flex-wrap justify-center gap-2">
+            <button
+              type="button"
+              onClick={() => navigate('/planner')}
+              className="rounded-lg bg-slate-900 px-4 py-2 text-xs font-semibold text-white hover:bg-slate-800"
+            >
+              Plan a journey
+            </button>
+            <button
+              type="button"
+              onClick={() => navigate('/history')}
+              className="rounded-lg border border-slate-300 px-4 py-2 text-xs font-semibold text-slate-800 hover:bg-slate-50"
+            >
+              Journey History
+            </button>
+          </div>
+        </div>
+      </MainLayout>
+    );
+  }
 
   return (
     <MainLayout>
