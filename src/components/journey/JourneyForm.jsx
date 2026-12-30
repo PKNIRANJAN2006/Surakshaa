@@ -3,7 +3,7 @@ import { ArrowUpDown, Crosshair, Search, Clock, Calendar } from 'lucide-react';
 import PlaceInput, { CURRENT_LOCATION_LABEL } from './PlaceInput.jsx';
 import TransportSelector from './TransportSelector.jsx';
 import { BENGALURU_LOCATIONS, QUICK_CORRIDORS } from '../../data/sampleRoutes.js';
-import { IS_DEMO_MODE } from '../../services/api.js';
+import { IS_DEMO_MODE, searchPlaces } from '../../services/api.js';
 
 function defaultTravelTime() {
   const d = new Date();
@@ -40,11 +40,15 @@ export default function JourneyForm({
     if (initialValues?.mode) {
       setMode(initialValues.mode);
     }
+    // A place set from outside (a saved search, a shortcut) comes with its own exact point, or none.
+    // Never keep the point of a different place that was typed before.
     if (initialValues?.source) {
       setSource(initialValues.source);
+      setSourceCoords(initialValues.sourceCoords || null);
     }
     if (initialValues?.destination) {
       setDestination(initialValues.destination);
+      setDestinationCoords(initialValues.destinationCoords || null);
     }
   }, [initialValues?.mode, initialValues?.source, initialValues?.destination]);
 
@@ -111,7 +115,31 @@ export default function JourneyForm({
     });
   };
 
-  const handleSubmit = (e) => {
+  /**
+   * A place typed without picking a suggestion has no exact point. Look it up here: one match is
+   * used as it is, several matches ask the traveller to choose, so we never guess between them.
+   */
+  const pin = async (text, coords, which) => {
+    if (coords || IS_DEMO_MODE) return { coords, text };
+    let res;
+    try {
+      res = await searchPlaces(text, homeCoords);
+    } catch {
+      return { coords: null, text }; // lookup not possible right now: let the server try
+    }
+    if (res.enabled === false) return { coords: null, text };
+    const places = res.places || [];
+    if (places.length === 0) {
+      throw new Error(`Could not find "${text}" (${which}). Add the area or city, for example "${text}, Bengaluru".`);
+    }
+    if (places.length === 1) return { coords: [places[0].lat, places[0].lon], text: places[0].label };
+    throw new Error(
+      `"${text}" (${which}) matches several places: ${places.slice(0, 3).map((p) => p.label).join(' | ')}. ` +
+        'Pick the right one from the list under the box.'
+    );
+  };
+
+  const handleSubmit = async (e) => {
     e.preventDefault();
     if (!source.trim() || !destination.trim()) {
       setError('Please enter both a starting location and destination.');
@@ -122,11 +150,28 @@ export default function JourneyForm({
       return;
     }
     setError('');
+    let from;
+    let to;
+    try {
+      from = await pin(source.trim(), sourceCoords, 'start');
+      to = await pin(destination.trim(), destinationCoords, 'destination');
+    } catch (err) {
+      setError(err.message);
+      return;
+    }
+    if (from.coords && !sourceCoords) {
+      setSource(from.text);
+      setSourceCoords(from.coords);
+    }
+    if (to.coords && !destinationCoords) {
+      setDestination(to.text);
+      setDestinationCoords(to.coords);
+    }
     onSearch({
-      source: source.trim(),
-      destination: destination.trim(),
-      sourceCoords,
-      destinationCoords,
+      source: from.text,
+      destination: to.text,
+      sourceCoords: from.coords,
+      destinationCoords: to.coords,
       mode,
       travelDateTime,
       maxExtraMinutes: Number(maxExtraMinutes),
@@ -158,7 +203,7 @@ export default function JourneyForm({
         <div className="relative flex flex-col gap-2.5">
           <PlaceInput
             id="sr-source"
-            near={destinationCoords || homeCoords}
+            near={homeCoords}
             picked={Boolean(sourceCoords)}
             listId="bengaluru-locations-list"
             value={source}
@@ -186,7 +231,7 @@ export default function JourneyForm({
 
           <PlaceInput
             id="sr-destination"
-            near={sourceCoords || homeCoords}
+            near={homeCoords}
             picked={Boolean(destinationCoords)}
             listId="bengaluru-locations-list"
             value={destination}
