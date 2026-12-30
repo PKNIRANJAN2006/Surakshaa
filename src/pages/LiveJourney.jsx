@@ -174,7 +174,11 @@ export default function LiveJourney() {
     realRemainingKm !== null && selectedRoute?.distanceKm
       ? Math.min(1, Math.max(0, 1 - realRemainingKm / selectedRoute.distanceKm))
       : null;
-  const shownProgress = realProgress ?? progress;
+  // With a real journey, progress comes only from real GPS. Before the first GPS position (or when
+  // location sharing is off) it is 0, never the demo simulation's starting value.
+  const shownProgress = useRealGps ? (realProgress ?? 0) : progress;
+  const waitingForGps = useRealGps && realPosition === null;
+  const trackingState = !useRealGps ? null : !consented ? 'off' : waitingForGps ? 'waiting' : 'live';
 
   const livePosition = useMemo(() => {
     if (useRealGps) return realPosition || waypoints[0] || [12.9716, 77.5946];
@@ -185,7 +189,7 @@ export default function LiveJourney() {
   }, [waypoints, progress, isDeviated, useRealGps, realPosition]);
 
   const remainingDistance = Number(
-    (realRemainingKm ?? (selectedRoute?.distanceKm || 0) * (1 - progress)).toFixed(1)
+    (realRemainingKm ?? (selectedRoute?.distanceKm || 0) * (1 - (useRealGps ? 0 : progress))).toFixed(1)
   );
   const remainingMinutes = Math.max(
     0,
@@ -509,10 +513,13 @@ useEffect(() => {
               </p>
             ) : null}
             {activeJourney && (
-            <p className="text-xs text-emerald-700 font-medium mt-2">
-             Journey status: {activeJourney.status}
+              <p className={`text-xs font-medium mt-2 ${trackingState && trackingState !== 'live' ? 'text-amber-800' : 'text-emerald-700'}`}>
+                Journey status: {activeJourney.status}
+                {trackingState === 'off' ? ' · not tracking yet, location sharing is off' : null}
+                {trackingState === 'waiting' ? ' · waiting for your first GPS position' : null}
+                {trackingState === 'live' ? ' · live, sharing your position' : null}
               </p>
-)}
+            )}
           </div>
 
           <div className="flex flex-wrap items-center gap-2.5 shrink-0">
@@ -579,7 +586,7 @@ useEffect(() => {
           <div className="rounded-xl border border-slate-200 bg-white p-4">
             <p className="text-xs text-slate-500">Estimated Arrival</p>
             <p className="mt-1 font-mono-tabular text-2xl font-bold text-slate-900">
-              {etaString}
+              {waitingForGps ? '—' : etaString}
             </p>
             <p className="text-[11px] text-slate-500 font-mono-tabular">
               ~{formatDuration(remainingMinutes)} left
@@ -600,7 +607,11 @@ useEffect(() => {
             </div>
             <p className="mt-1.5 text-[11px] text-slate-500">
               {useRealGps
-                ? 'Based on your live GPS position'
+                ? trackingState === 'off'
+                  ? 'Not tracking: turn on location sharing to follow your progress'
+                  : trackingState === 'waiting'
+                  ? 'Waiting for your first GPS position'
+                  : 'Based on your live GPS position'
                 : progress >= 1 ? 'Arrived at destination (Demo)' : isPlaying ? 'Simulating movement' : 'Simulation paused'}
             </p>
           </div>

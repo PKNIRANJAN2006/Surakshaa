@@ -10,7 +10,7 @@ import {
   INITIAL_TRUSTED_CONTACTS,
 } from '../data/sampleContacts.js';
 import { INITIAL_SAMPLE_JOURNEYS } from '../data/sampleJourneys.js';
-import { buildSampleRouteSearch } from '../data/sampleRoutes.js';
+import { buildSampleRouteSearch, findSamplePlaces } from '../data/sampleRoutes.js';
 
 const API_BASE_URL = (import.meta.env.VITE_API_BASE_URL || '').replace(/\/$/, '');
 
@@ -112,6 +112,11 @@ export async function searchRoutes(searchParams) {
 /* ---------------------------------------------------------------------------
  * Journeys
  * ------------------------------------------------------------------------- */
+
+/** GET /api/journeys/active — the signed-in user's running journey, or {journey: null}. */
+export async function getActiveJourney() {
+  return requestWithFallback('/api/journeys/active', { method: 'GET' }, () => ({ journey: null }));
+}
 
 /** POST /api/journeys/start */
 export async function startJourney(journeyPayload) {
@@ -310,7 +315,10 @@ export async function deleteAccount(password) {
 
 /** GET /api/places/search?q= — suggestions for the place boxes. Empty in demo mode. */
 export async function searchPlaces(query, near) {
-  if (IS_DEMO_MODE) return { places: [], enabled: false };
+  if (IS_DEMO_MODE) {
+    // Offline demo: suggest only the built-in sample places, so every pin is a real, known spot.
+    return { places: findSamplePlaces(query), enabled: true };
+  }
   // `near` = [lat, lon]: the server then prefers places close to that point.
   const bias = Array.isArray(near) && near.length === 2 ? `&lat=${near[0]}&lon=${near[1]}` : '';
   return requestWithFallback(`/api/places/search?q=${encodeURIComponent(query)}${bias}`, { method: 'GET' }, requireBackend);

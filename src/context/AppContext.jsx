@@ -15,6 +15,7 @@ import {
   getUserProfile as apiGetUserProfile,
   updateUserProfile as apiUpdateUserProfile,
   getJourneys as apiGetJourneys,
+  getActiveJourney as apiGetActiveJourney,
   loginUser as apiLoginUser,
   registerUser as apiRegisterUser,
   logoutUser as apiLogoutUser,
@@ -124,6 +125,12 @@ export function AppProvider({ children }) {
     });
   });
   const [activeJourney, setActiveJourney] = useState(null);
+  // On a full page load with a saved sign-in we first ask the server whether a journey is running.
+  // 'pending' holds the protected pages back until that is known.
+  const [sessionCheck, setSessionCheck] = useState(() => {
+    const saved = loadInitialAuthUser();
+    return !IS_DEMO_MODE && saved && !saved.isDemoSession ? 'pending' : 'done';
+  });
 
   const [selectedRouteId, setSelectedRouteId] = useState(() => {
     const savedRouteId = readStorage(STORAGE_KEYS.ACTIVE_ROUTE, null);
@@ -167,6 +174,65 @@ export function AppProvider({ children }) {
 
   const authUserRef = useRef(authUser);
   authUserRef.current = authUser;
+
+  // Page load (or refresh) with a saved sign-in:
+  //  - a journey is running: stay signed in and pick it up again, as often as the page is refreshed;
+  //  - nothing is running: sign out on this device and start from the fresh sign-in page.
+  useEffect(() => {
+    if (sessionCheck !== 'pending') return undefined;
+    let active = true;
+    apiGetActiveJourney()
+      .then((res) => {
+        if (!active) return;
+        const j = res?.journey;
+        if (j) {
+          const wp = Array.isArray(j.waypoints) ? j.waypoints : [];
+          const route = {
+            id: j.routeId || 'route-restored',
+            name: j.routeName,
+            type: 'safest',
+            mode: j.mode,
+            modeLabel: j.modeLabel,
+            waypoints: wp,
+            distanceKm: j.distanceKm,
+            durationMin: j.durationMin,
+            additionalMinutes: j.additionalMinutes,
+            estimatedSafetyScore: j.estimatedSafetyScore,
+            riskLevel: j.riskLevel,
+            segments: [],
+            safetyFacilities: [],
+          };
+          setSearchResult({
+            source: { label: j.source, area: '', coords: wp[0] },
+            destination: { label: j.destination, area: '', coords: wp[wp.length - 1] },
+            transport: j.mode,
+            mode: j.mode,
+            modeLabel: j.modeLabel,
+            isDemo: false,
+            routes: [route],
+          });
+          setSelectedRouteId(route.id);
+          setActiveJourney(j);
+        } else {
+          // Signed out on this device only. The server token is not revoked, so other devices stay signed in.
+          resetLocalSession();
+          showToast({
+            title: 'Signed out',
+            message: 'The page was reloaded and no journey is running, so you were signed out.',
+            variant: 'info',
+            duration: 6000,
+          });
+        }
+        setSessionCheck('done');
+      })
+      .catch(() => {
+        // The server could not be reached, so we cannot tell. Keep the session rather than guess.
+        if (active) setSessionCheck('done');
+      });
+    return () => {
+      active = false;
+    };
+  }, [sessionCheck, resetLocalSession, showToast]);
 
   // The server rejected our token (expired, signed out elsewhere, password changed...).
   useEffect(() => {
@@ -600,6 +666,7 @@ export function AppProvider({ children }) {
     <AppContext.Provider
       value={{
         isDemoMode: IS_DEMO_MODE,
+        sessionChecking: sessionCheck === 'pending',
         authUser,
         profile,
         contacts,

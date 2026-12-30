@@ -549,9 +549,10 @@ def search_routes(request: RouteRequest, current_user: dict = Depends(get_curren
     client = maps.get_client()
     try:
         # A typed name is looked up near the other end of the trip when that end is known.
-        dest_hint = tuple(request.destinationCoords) if request.destinationCoords else None
-        start = client.resolve(request.source, request.sourceCoords, near=dest_hint)
-        end = client.resolve(request.destination, request.destinationCoords, near=(start.lat, start.lon))
+        # A typed name is matched on its own. It is not biased towards the other end of the trip: that
+        # pulled names to the wrong place on longer trips (a start in one city, an end in another).
+        start = client.resolve(request.source, request.sourceCoords)
+        end = client.resolve(request.destination, request.destinationCoords)
         options = client.route_options(mode, start, end)
     except maps.MapsError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.message)
@@ -687,6 +688,35 @@ def complete_journey(payload: JourneyComplete, background: BackgroundTasks, curr
 
     background.add_task(notify_journey_event, current_user["id"], payload.id, "arrival")
     return {"journey": journey_to_api(row), "isDemo": False}
+
+
+ACTIVE_JOURNEY_MAX_AGE_HOURS = 24   # a journey left "In Progress" for longer is treated as abandoned
+
+
+@app.get("/api/journeys/active")
+def get_active_journey(current_user: dict = Depends(get_current_user)):
+    """The signed-in user's journey that is still running, so a refreshed page can pick it up again.
+
+    Returns {"journey": null} when nothing is running. The route's waypoints are included so the
+    live page can draw the route again.
+    """
+    since = (utcnow() - timedelta(hours=ACTIVE_JOURNEY_MAX_AGE_HOURS)).isoformat()
+    with db() as conn:
+        row = conn.execute(
+            "SELECT * FROM journeys WHERE user_id = ? AND status = 'In Progress' AND started_at >= ? "
+            "ORDER BY started_at DESC LIMIT 1",
+            (current_user["id"], since),
+        ).fetchone()
+        if row is None:
+            return {"journey": None}
+        token = active_share_token(conn, row["id"])
+    data = journey_to_api(row)
+    try:
+        data["waypoints"] = json.loads(row["route_json"]) if row["route_json"] else []
+    except ValueError:
+        data["waypoints"] = []
+    data["trackingUrl"] = tracking_url(token) if token else None
+    return {"journey": data}
 
 
 @app.get("/api/journeys")

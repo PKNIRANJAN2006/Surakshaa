@@ -432,13 +432,13 @@ class TestMaps:
         client.get("/api/places/search?q=Koramangala&lat=12.97&lon=77.64", headers=auth(user_token))
         geo = [c for c in calls if c.url.path.endswith("/search")][-1]
         assert geo.url.params["focus.point.lat"] == "12.97" and geo.url.params["focus.point.lon"] == "77.64"
-        # A typed destination is looked up near the start point.
+        # A typed destination is NOT pulled towards the start: that moved names to the wrong city.
         calls.clear()
         client.post("/api/routes/search", headers=auth(user_token),
                     json={"source": "Home", "destination": "Koramangala", "mode": "walking",
                           "sourceCoords": [12.9784, 77.6408]})
         geo = [c for c in calls if c.url.path.endswith("/search")][-1]
-        assert geo.url.params["focus.point.lat"] == "12.9784"
+        assert "focus.point.lat" not in geo.url.params
 
     def test_unknown_place_is_422(self, client, user_token):
         maps.set_client(maps.MapsClient(transport=httpx.MockTransport(lambda r: httpx.Response(200, json={"features": []}))))
@@ -966,3 +966,31 @@ class TestPinsShowWhereTheyAre:
                         json={"source": "Indiranagar", "destination": "Koramangala", "mode": "walking",
                               "sourceCoords": [12.97, 77.59], "destinationCoords": [12.93, 77.62]}).json()
         assert d["source"]["matched"] is False and d["destination"]["matched"] is False
+
+
+class TestActiveJourney:
+    def test_none_when_nothing_is_running(self, client, user_token):
+        r = client.get("/api/journeys/active", headers=auth(user_token))
+        assert r.status_code == 200 and r.json() == {"journey": None}
+
+    def test_running_journey_comes_back_with_its_route(self, client, user_token):
+        j = start(client, user_token)["journey"]
+        for _ in range(2):   # asking again, as a page refresh does, gives the same journey
+            got = client.get("/api/journeys/active", headers=auth(user_token)).json()["journey"]
+            assert got["id"] == j["id"] and got["status"] == "In Progress"
+            assert got["waypoints"] == ROUTE and got["trackingUrl"]
+
+    def test_completed_journey_is_no_longer_active(self, client, user_token):
+        j = start(client, user_token)["journey"]
+        client.post("/api/journeys/complete", headers=auth(user_token), json={"id": j["id"]})
+        assert client.get("/api/journeys/active", headers=auth(user_token)).json() == {"journey": None}
+
+    def test_abandoned_journey_is_not_active(self, client, user_token):
+        j = start(client, user_token)["journey"]
+        conn = get_connection()
+        conn.execute("UPDATE journeys SET started_at = '2020-01-01T00:00:00+00:00' WHERE id = ?", (j["id"],))
+        conn.commit(); conn.close()
+        assert client.get("/api/journeys/active", headers=auth(user_token)).json() == {"journey": None}
+
+    def test_needs_sign_in(self, client):
+        assert client.get("/api/journeys/active").status_code == 401

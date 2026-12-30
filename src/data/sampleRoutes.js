@@ -274,35 +274,45 @@ export const DEMO_TESTIMONIALS = [
   },
 ];
 
-function findLocationCoords(query, fallbackIndex = 0) {
-  if (!query || typeof query !== 'string') {
+/** Suggestions for the offline demo: only the built-in sample places, never an invented spot. */
+export function findSamplePlaces(query) {
+  const q = typeof query === 'string' ? query.trim().toLowerCase() : '';
+  if (q.length < 2) return [];
+  return BENGALURU_LOCATIONS.filter(
+    (loc) => loc.name.toLowerCase().includes(q) || loc.area.toLowerCase().includes(q)
+  )
+    .slice(0, 5)
+    .map((loc) => ({ label: `${loc.name}, ${loc.area}`, lat: loc.coords[0], lon: loc.coords[1] }));
+}
+
+/**
+ * Find a start or end point for the offline demo.
+ * A picked suggestion (exact coordinates) is used as is. Typed text must match a sample place;
+ * the demo never invents a point for a name it does not know, because that pin would be random.
+ */
+function findLocationCoords(query, fallbackIndex = 0, pickedCoords = null) {
+  if (Array.isArray(pickedCoords) && pickedCoords.length === 2) {
+    const known = BENGALURU_LOCATIONS.find(
+      (loc) => loc.coords[0] === pickedCoords[0] && loc.coords[1] === pickedCoords[1]
+    );
+    return known || { id: 'picked', name: String(query || 'Selected place'), area: '', coords: pickedCoords };
+  }
+  if (!query || typeof query !== 'string' || !query.trim()) {
     return BENGALURU_LOCATIONS[fallbackIndex];
   }
   const normalized = query.trim().toLowerCase();
-  const exact = BENGALURU_LOCATIONS.find(
-    (loc) =>
-      loc.name.toLowerCase().includes(normalized) ||
-      normalized.includes(loc.name.toLowerCase()) ||
-      loc.area.toLowerCase().includes(normalized)
+  const match =
+    normalized.length >= 3 &&
+    (BENGALURU_LOCATIONS.find((loc) => loc.name.toLowerCase() === normalized) ||
+      BENGALURU_LOCATIONS.find((loc) => normalized.includes(loc.name.toLowerCase())) ||
+      BENGALURU_LOCATIONS.find((loc) => loc.name.toLowerCase().includes(normalized)));
+  if (match) return match;
+  const examples = BENGALURU_LOCATIONS.slice(0, 3).map((loc) => loc.name).join(', ');
+  throw new Error(
+    `The offline demo only knows a few sample places in Bengaluru (for example ${examples}), ` +
+      `so it cannot place "${query.trim()}" on the map. Pick a suggestion from the list. ` +
+      'To search real places, connect the backend (set VITE_API_BASE_URL).'
   );
-  if (exact) return exact;
-
-  // Deterministic pseudo-offset within Bengaluru urban ring for custom text input
-  let hash = 0;
-  for (let i = 0; i < normalized.length; i += 1) {
-    hash = (hash * 31 + normalized.charCodeAt(i)) % 10000;
-  }
-  const latOffset = ((hash % 80) - 40) * 0.0011;
-  const lngOffset = (((Math.floor(hash / 80)) % 80) - 40) * 0.0012;
-  return {
-    id: `custom-${hash}`,
-    name: query.trim(),
-    area: 'Bengaluru Urban Area (Demo)',
-    coords: [
-      Number((12.965 + latOffset).toFixed(4)),
-      Number((77.615 + lngOffset).toFixed(4)),
-    ],
-  };
 }
 
 function haversineKm(a, b) {
@@ -361,9 +371,11 @@ export function buildSampleRouteSearch({
   mode = 'walking',
   travelDateTime = '',
   maxExtraMinutes = 15,
+  sourceCoords = null,
+  destinationCoords = null,
 }) {
-  const srcLoc = findLocationCoords(source, 0);
-  const dstLoc = findLocationCoords(destination, 1);
+  const srcLoc = findLocationCoords(source, 0, sourceCoords);
+  const dstLoc = findLocationCoords(destination, 1, destinationCoords);
 
   // Ensure source and destination aren't identical coordinates
   const safeDstCoords =
