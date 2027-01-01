@@ -39,6 +39,26 @@ export default function RouteComparison() {
     });
   };
 
+  if (routes.length === 0) {
+    return (
+      <MainLayout>
+        <div className="mx-auto max-w-xl space-y-4 rounded-xl border border-slate-200 bg-white p-6 text-center">
+          <h1 className="font-display text-xl font-bold text-slate-900">No routes to compare</h1>
+          <p className="text-sm text-slate-600">
+            Plan a new journey to see route options. Routes from a finished journey are cleared.
+          </p>
+          <button
+            type="button"
+            onClick={() => navigate('/planner')}
+            className="rounded-lg bg-slate-900 px-4 py-2 text-xs font-semibold text-white hover:bg-slate-800"
+          >
+            Plan a journey
+          </button>
+        </div>
+      </MainLayout>
+    );
+  }
+
   return (
     <MainLayout>
       <div className="space-y-6">

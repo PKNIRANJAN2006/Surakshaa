@@ -28,6 +28,7 @@ import {
 import {
   readStorage,
   writeStorage,
+  removeStorage,
   STORAGE_KEYS,
   getAuthToken,
   hasValidToken,
@@ -419,6 +420,19 @@ export function AppProvider({ children }) {
     [selectedRoute, searchResult, searchParams.mode, selectRoute, showToast]
   );
 
+  /**
+   * The trip is over (Mark Arrived, or the GPS reached the destination).
+   * Keeps the finished journey record so the Live page can say it ended, and drops everything that
+   * belongs to a trip in progress: the compared routes, the chosen route and the "Active Corridor" card.
+   */
+  const endJourney = useCallback((finishedJourney) => {
+    setActiveJourney(finishedJourney || null);
+    setSearchResult(null);
+    setSelectedRouteId('route-safest-walking');
+    removeStorage(STORAGE_KEYS.LAST_SEARCH);
+    removeStorage(STORAGE_KEYS.ACTIVE_ROUTE);
+  }, []);
+
   const addJourneyToHistory = useCallback((entry) => {
     setJourneys((prev) => {
       // Replace an existing entry with the same id instead of listing it twice.
@@ -685,6 +699,7 @@ export function AppProvider({ children }) {
         performRouteSearch,
         selectRoute,
         startLiveJourney,
+        endJourney,
         addJourneyToHistory,
         saveProfile,
         addContact,

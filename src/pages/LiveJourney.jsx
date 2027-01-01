@@ -69,7 +69,7 @@ export default function LiveJourney() {
     selectedRoute,
     contacts,
     showToast,
-    setActiveJourney,
+    endJourney,
     addJourneyToHistory,
     activeJourney,
     isDemoMode,
@@ -95,7 +95,8 @@ export default function LiveJourney() {
   const journeyOpen = useRealGps && activeJourney?.status === 'In Progress';
   // The moving "demo" journey runs only in demo mode. With a real backend and no open journey,
   // nothing should move: the page shows that no journey is in progress instead.
-  const useSim = !useRealGps && (isDemoMode || Boolean(searchResult?.isDemo));
+  // Once a journey has ended the routes are cleared (searchResult is null), so nothing simulates.
+  const useSim = !useRealGps && Boolean(searchResult) && (isDemoMode || Boolean(searchResult?.isDemo));
   const [consented, setConsented] = useState(false);
   const [consentDismissed, setConsentDismissed] = useState(false);
   const tracking = journeyOpen && consented;
@@ -379,13 +380,17 @@ export default function LiveJourney() {
       });
     }
   };
-const handleCompleteJourneyDemo = async () => {
+// Ends the trip. Used by the "Mark Arrived" button, by the demo simulation reaching its end, and by
+// real GPS reaching the destination, so all three behave the same.
+const handleCompleteJourneyDemo = async (arrivedByGps = false) => {
+  if (completionStarted.current && arrivedByGps) return;
   setProgress(1);
   setIsPlaying(false);
   completionStarted.current = true;
 
   // With a real backend a journey can only be saved if it was started through the API.
   if (!isDemoMode && !activeJourney?.id) {
+    completionStarted.current = false;
     showToast({
       title: 'Journey not saved',
       message: 'Start a journey from Compare Routes so it can be saved to your history.',
@@ -400,9 +405,6 @@ const handleCompleteJourneyDemo = async () => {
       id: activeJourney?.id,
       status: 'Completed',
     });
-
-    // Update the active journey status
-    setActiveJourney(res.journey);
 
     // Save the completed journey to history
     addJourneyToHistory({
@@ -424,12 +426,20 @@ const handleCompleteJourneyDemo = async () => {
       highlights: ['Arrived safely along safety-prioritized demo corridor'],
     });
 
+    // Tracking and sharing stop (the journey is no longer "In Progress"), and the compared routes,
+    // the chosen route and the Active Corridor card are cleared.
+    endJourney(res.journey);
+
     showToast({
-      title: 'Journey completed!',
-      message: 'Your journey has been saved to history.',
+      title: arrivedByGps ? 'You have arrived' : 'Journey completed!',
+      message: arrivedByGps
+        ? 'You reached your destination. Tracking stopped and the journey was saved to history.'
+        : 'Tracking stopped and your journey has been saved to history.',
       variant: 'success',
     });
   } catch (error) {
+    // Let the person (or the GPS) try again.
+    completionStarted.current = false;
     showToast({
       title: 'Could not save the journey',
       message: error.message || 'Please check your connection.',
@@ -439,21 +449,37 @@ const handleCompleteJourneyDemo = async () => {
 };
 useEffect(() => {
   if (useSim && progress >= 1 && !completionStarted.current) {
-    completionStarted.current = true;
     handleCompleteJourneyDemo();
   }
 }, [progress]);
 
+// Real GPS: two fixes in a row at the destination end the journey by themselves, exactly like Mark Arrived.
+const arrivalFixes = useRef(0);
+useEffect(() => {
+  if (!tracking || realRemainingKm === null) {
+    arrivalFixes.current = 0;
+    return;
+  }
+  const radiusKm = Math.min(150, Math.max(75, gpsAccuracy || 0)) / 1000;
+  arrivalFixes.current = realRemainingKm <= radiusKm ? arrivalFixes.current + 1 : 0;
+  if (arrivalFixes.current >= 2 && !completionStarted.current) {
+    handleCompleteJourneyDemo(true);
+  }
+}, [realPosition]);
+
   if (!useSim && !journeyOpen) {
-    const ended = useRealGps && activeJourney?.status && activeJourney.status !== 'In Progress';
+    const ended = Boolean(activeJourney?.status) && activeJourney.status !== 'In Progress';
+    const arrived = ended && activeJourney.status === 'Completed';
     return (
       <MainLayout>
         <div className="mx-auto max-w-xl space-y-4 rounded-xl border border-slate-200 bg-white p-6 text-center">
           <h1 className="font-display text-xl font-bold text-slate-900">
-            {ended ? 'This journey has ended' : 'No journey in progress'}
+            {arrived ? 'You have arrived' : ended ? 'This journey has ended' : 'No journey in progress'}
           </h1>
           <p className="text-sm text-slate-600">
-            {ended
+            {arrived
+              ? 'Tracking and sharing have stopped and the route comparison was cleared. The trip is saved in your Journey History.'
+              : ended
               ? `Its status is "${activeJourney.status}". You can find it in your Journey History.`
               : 'Live tracking starts only after you pick a route and choose "Select & Monitor Journey". Nothing is being tracked or shared right now.'}
           </p>
@@ -702,7 +728,7 @@ useEffect(() => {
                 </button>
                 <button
                   type="button"
-                  onClick={handleCompleteJourneyDemo}
+                  onClick={() => handleCompleteJourneyDemo()}
                   className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3 py-2 text-xs font-semibold text-white hover:bg-emerald-700 transition-colors whitespace-nowrap"
                 >
                   <CheckCircle2 className="h-3.5 w-3.5" />
